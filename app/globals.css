@@ -1,0 +1,577 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@source "../node_modules/streamdown/dist/index.js";
+
+@custom-variant dark (&:is(.dark *));
+@custom-variant desktop (@media (min-width: 950px));
+@custom-variant touch-device (@media (hover: none));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace;
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-input-chat: var(--fill-input-chat);
+  --color-border: var(--border);
+  --color-link: var(--link-color);
+  --color-destructive: var(--destructive);
+  --color-premium-bg: var(--premium-bg);
+  --color-premium-text: var(--premium-text);
+  --color-premium-hover: var(--premium-hover);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.625rem;
+  --background: #ffffff;
+  --foreground: #141414;
+  --card: #ffffff;
+  --card-foreground: #000000;
+  --popover: #ffffff;
+  --popover-foreground: #000000;
+  --primary: #ffffff;
+  --primary-foreground: #000000;
+  --secondary: #181818;
+  --secondary-foreground: #000000;
+  --muted: #f8f8f8;
+  --muted-foreground: #666666;
+  --accent: #f8f8f8;
+  --accent-foreground: #000000;
+  --destructive: #dc2626;
+  --border: #e5e5e5;
+  --input: #e5e5e5;
+  --ring: #999999;
+  --chart-1: #ff4500;
+  --chart-2: #51da4c;
+  --chart-3: #0000ff;
+  --chart-4: #84cc16;
+  --chart-5: #f97316;
+  --sidebar: #ffffff;
+  --sidebar-foreground: #000000;
+  --sidebar-primary: #ffffff;
+  --sidebar-primary-foreground: #000000;
+  --sidebar-accent: #f8f8f8;
+  --sidebar-accent-foreground: #000000;
+  --sidebar-border: #e5e5e5;
+  --sidebar-ring: #999999;
+
+  /* Custom chat input */
+  --fill-input-chat: #f5f5f5;
+
+  /* Custom link colors */
+  --link-color: #7e9fbe;
+
+  /* Premium/Upgrade colors */
+  --premium-bg: #f1f1fb;
+  --premium-text: #5d5bd0;
+  --premium-hover: #e4e4f6;
+
+  /* Scrollbar colors */
+  --scrollbar-track: var(--background);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.2);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.3);
+}
+
+.dark {
+  --background: #141414;
+  --foreground: #ffffff;
+  --card: #111111;
+  --card-foreground: #ffffff;
+  --popover: #111111;
+  --popover-foreground: #ffffff;
+  --primary: #000000;
+  --primary-foreground: #ffffff;
+  --secondary: #181818;
+  --secondary-foreground: #ffffff;
+  --muted: #222222;
+  --muted-foreground: #999999;
+  --accent: #222222;
+  --accent-foreground: #ffffff;
+  --destructive: #ef4444;
+  --border: #333333;
+  --input: #333333;
+  --ring: #666666;
+  --chart-1: #ff4500;
+  --chart-2: #51da4c;
+  --chart-3: #0000ff;
+  --chart-4: #84cc16;
+  --chart-5: #f97316;
+  --sidebar: #0a0a0a;
+  --sidebar-foreground: #ffffff;
+  --sidebar-primary: #000000;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #222222;
+  --sidebar-accent-foreground: #ffffff;
+  --sidebar-border: #333333;
+  --sidebar-ring: #666666;
+
+  /* Custom chat input */
+  --fill-input-chat: #1a1a1a;
+
+  /* Custom link colors */
+  --link-color: #7e9fbe;
+
+  /* Premium/Upgrade colors */
+  --premium-bg: #373669;
+  --premium-text: #dcdbf6;
+  --premium-hover: #414071;
+
+  /* Scrollbar colors */
+  --scrollbar-track: var(--background);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.3);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+.message-navigator-preview-glass {
+  background: color-mix(
+    in srgb,
+    var(--popover) 18%,
+    color-mix(in srgb, var(--popover) 80%, transparent)
+  );
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
+  box-shadow: 0 16px 40px -18px rgb(0 0 0 / 55%);
+}
+
+.dark .message-navigator-preview-glass {
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 80%);
+}
+
+.chat-input-glass-surface {
+  background: var(--fill-input-chat);
+}
+
+.chat-input-glass-context {
+  background: var(--fill-input-chat);
+  background: color-mix(in srgb, var(--fill-input-chat) 96%, var(--background));
+}
+
+.computer-reconnection-warning {
+  background: var(--background);
+  background: color-mix(in srgb, var(--background) 90%, #f59e0b);
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes text-shimmer {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes worked-for-content-open {
+  from {
+    height: 0;
+    opacity: 0;
+    transform: translateY(-0.375rem);
+  }
+  to {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes worked-for-content-close {
+  from {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    height: 0;
+    opacity: 0;
+    transform: translateY(-0.375rem);
+  }
+}
+
+.animate-text-shimmer {
+  animation-name: text-shimmer;
+  animation-iteration-count: infinite;
+  animation-timing-function: ease-in-out;
+}
+
+.worked-for-content {
+  overflow: hidden;
+  transform-origin: top;
+}
+
+.worked-for-content[data-state="open"] {
+  animation: worked-for-content-open 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.worked-for-content[data-state="closed"] {
+  animation: worked-for-content-close 360ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/*
+ * Tool run rows live from the first tool call, so their details are already
+ * on screen when the run settles. Only the fold (and any later reopen) is
+ * animated; the summary header slides in above the details as they fold.
+ */
+@keyframes agent-tool-group-header-in {
+  from {
+    height: 0;
+    margin-bottom: 0;
+    opacity: 0;
+    transform: translateY(0.25rem);
+  }
+  to {
+    height: 1.25rem;
+    margin-bottom: 0.5rem;
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.agent-tool-group-header {
+  margin-bottom: 0.5rem;
+}
+
+.agent-tool-group-header[data-entering="true"] {
+  animation: agent-tool-group-header-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.agent-tool-group-content {
+  overflow: hidden;
+  transform-origin: top;
+}
+
+.agent-tool-group-content[data-state="open"][data-animate-open="true"] {
+  animation: worked-for-content-open 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.agent-tool-group-content[data-state="closed"] {
+  animation: worked-for-content-close 360ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes chat-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.chat-view-enter {
+  animation: chat-view-enter 160ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+@keyframes drawer-backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.drawer-backdrop-enter {
+  animation: drawer-backdrop-enter 180ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+@keyframes drawer-panel-enter {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.drawer-panel-enter {
+  animation: drawer-panel-enter 200ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+@keyframes chat-prediction-placeholder-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
+.chat-prediction-placeholder-exit {
+  animation: chat-prediction-placeholder-exit 180ms cubic-bezier(0.2, 0, 0, 1)
+    forwards;
+}
+
+@keyframes chat-prediction-enter {
+  from {
+    transform: translate3d(0, 2px, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.chat-prediction-enter {
+  animation: chat-prediction-enter 460ms cubic-bezier(0.22, 1, 0.36, 1) 90ms
+    backwards;
+}
+
+@keyframes chat-prediction-text-enter {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+.chat-prediction-text-enter {
+  animation: chat-prediction-text-enter 440ms cubic-bezier(0.22, 1, 0.36, 1)
+    90ms backwards;
+}
+
+@keyframes chat-prediction-kbd-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.chat-prediction-kbd-enter {
+  animation: chat-prediction-kbd-enter 300ms cubic-bezier(0.22, 1, 0.36, 1)
+    220ms backwards;
+}
+
+@keyframes source-message-arrival {
+  0% {
+    opacity: 0;
+  }
+  12%,
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.source-message-highlight {
+  position: relative;
+  outline: none;
+}
+
+.source-message-highlight::after {
+  position: absolute;
+  inset: -0.375rem;
+  border-radius: calc(1rem + 0.375rem);
+  background-color: color-mix(in srgb, var(--link-color) 7%, transparent);
+  box-shadow: 0 0 1.5rem color-mix(in srgb, var(--link-color) 10%, transparent);
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  animation: source-message-arrival 2400ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-text-shimmer,
+  .chat-view-enter,
+  .drawer-backdrop-enter,
+  .drawer-panel-enter,
+  .chat-prediction-enter,
+  .chat-prediction-text-enter,
+  .chat-prediction-kbd-enter {
+    animation: none;
+    transform: none;
+    filter: none;
+  }
+
+  .chat-prediction-placeholder-exit {
+    display: none;
+    animation: none;
+  }
+
+  .worked-for-content[data-state="open"],
+  .worked-for-content[data-state="closed"],
+  .agent-tool-group-header[data-entering="true"],
+  .agent-tool-group-content[data-state="open"][data-animate-open="true"],
+  .agent-tool-group-content[data-state="closed"] {
+    animation-duration: 1ms;
+    transform: none;
+  }
+
+  .source-message-highlight::after {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+html[data-app-hidden="true"] *,
+html[data-app-hidden="true"] *::before,
+html[data-app-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
+}
+
+/* WebKit keeps CSS animations ticking inside visibility:hidden subtrees. */
+[data-sidebar-list-hidden="true"] *,
+[data-sidebar-list-hidden="true"] *::before,
+[data-sidebar-list-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
+
+/* Scrollbar Styles */
+
+/* Firefox. WebKit and Chromium ignore every ::-webkit-scrollbar rule once
+   scrollbar-width or scrollbar-color applies, so keep the standard
+   properties away from engines that support the pseudo-elements. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+
+  .sidebar-chat-scroll {
+    scrollbar-color: var(--sidebar-scroll-thumb) transparent;
+  }
+}
+
+/* Chrome, Edge, and Safari */
+*::-webkit-scrollbar {
+  width: 12px;
+}
+
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 6px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 6px;
+  border: 2px solid var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar-track:hover {
+  background: var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar:hover {
+  background: var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar-corner {
+  background: var(--scrollbar-track);
+}
+
+/* Animate the inherited color because native scrollbar parts don't reliably
+   support transitions themselves. */
+@property --sidebar-scroll-thumb {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+.sidebar-chat-scroll {
+  --sidebar-scroll-thumb: transparent;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-chat-scroll {
+    transition: --sidebar-scroll-thumb 150ms ease-out;
+  }
+}
+
+.sidebar-chat-scroll[data-scrolling="true"] {
+  --sidebar-scroll-thumb: var(--scrollbar-thumb);
+  transition: none;
+}
+
+@media (hover: hover) {
+  .sidebar-chat-scroll:hover {
+    --sidebar-scroll-thumb: var(--scrollbar-thumb);
+    transition: none;
+  }
+}
+
+.sidebar-chat-scroll::-webkit-scrollbar,
+.sidebar-chat-scroll::-webkit-scrollbar-track,
+.sidebar-chat-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Paint 4px (8px on hover or drag) inside the same 12px hit area so task
+   titles stay put as the thumb appears and expands. */
+.sidebar-chat-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--sidebar-scroll-thumb);
+  background-clip: padding-box;
+  border: 4px solid transparent;
+}
+
+.sidebar-chat-scroll::-webkit-scrollbar-thumb:hover,
+.sidebar-chat-scroll::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}

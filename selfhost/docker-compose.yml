@@ -1,0 +1,75 @@
+# Containers of a personal install. Ports are published on loopback only; the
+# `web` service is the one public entry. Both containers share one network namespace so that
+# http://localhost:9000 means the same file store to Convex, the app and the
+# browser; signed file URLs are only valid for the exact host they name.
+name: hackerai
+services:
+  storage:
+    image: rustfs/rustfs:1.0.7
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_REGION: us-east-1
+    volumes:
+      - /var/lib/hackerai-files:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:3210:3210"
+  database:
+    image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4
+    restart: unless-stopped
+    stop_signal: SIGINT
+    network_mode: "service:storage"
+    depends_on: [storage]
+    environment:
+      INSTANCE_NAME: ${INSTANCE_NAME}
+      INSTANCE_SECRET: ${INSTANCE_SECRET}
+      CONVEX_CLOUD_ORIGIN: https://db.${PUBLIC_DOMAIN}
+      CONVEX_SITE_ORIGIN: http://localhost:3211
+      DISABLE_BEACON: "true"
+      DISABLE_METRICS_ENDPOINT: "true"
+      RUST_LOG: warn
+    volumes:
+      - /var/lib/hackerai-convex:/convex/data
+  # Passes commands from the Agent runner to the sandbox.
+  relay:
+    image: centrifugo/centrifugo@sha256:90be10af3cb1c73c6b6cff8f6bcf02f8c0537d6aa1ed9f2cfe59a9e776a0c3d5
+    restart: unless-stopped
+    command: centrifugo -c config.json
+    environment:
+      CENTRIFUGO_TOKEN_HMAC_SECRET_KEY: ${CENTRIFUGO_TOKEN_SECRET}
+      CENTRIFUGO_API_KEY: ${CENTRIFUGO_API_KEY}
+    volumes:
+      - ../docker/centrifugo/config.json:/centrifugo/config.json:ro
+    ports:
+      - "127.0.0.1:18000:8000"
+  # Agent mode's commands run in here, not on the server itself. Its work folder
+  # is /var/lib/hackerai-workspace on the server.
+  sandbox:
+    build:
+      context: ..
+      dockerfile: selfhost/sandbox/Dockerfile
+    image: hackerai-selfhost-sandbox
+    hostname: sandbox
+    init: true
+    restart: unless-stopped
+    depends_on: [storage, database, relay]
+    # The same abilities as the project's docker/run.sh (nmap, tcpdump, gdb).
+    cap_add: [NET_RAW, NET_ADMIN, SYS_PTRACE]
+    mem_limit: 4g
+    pids_limit: 4096
+    shm_size: 512m
+    volumes:
+      - /var/lib/hackerai-workspace:/home/user/workspace
+      - /var/lib/hackerai-sandbox/token:/run/sandbox-token:ro
+  web:
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /var/lib/hackerai-caddy:/data

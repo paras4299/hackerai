@@ -1,0 +1,28 @@
+# Public HTTPS entry. Certificates are issued and renewed automatically.
+(common) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}
+}
+{$PUBLIC_DOMAIN} {
+	import common
+	header X-Frame-Options "SAMEORIGIN"
+	reverse_proxy 127.0.0.1:3000 {
+		# Next.js builds some redirects from the address it listens on.
+		header_down Location "^https?://(localhost|127\.0\.0\.1):3000" "https://{$PUBLIC_DOMAIN}"
+	}
+}
+auth.{$PUBLIC_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:4100
+}
+db.{$PUBLIC_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3210
+}
+files.{$PUBLIC_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:9000
+}

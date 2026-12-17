@@ -1,0 +1,882 @@
+import "@testing-library/jest-dom";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
+import {
+  DndContext,
+  KeyboardSensor,
+  MouseSensor,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import type { ReactNode } from "react";
+import {
+  clearAllDrafts,
+  clearSidebarTaskLastVisitedAt,
+  getDraftContentById,
+  markSidebarTaskVisited,
+  readSidebarTaskLastVisitedAt,
+  upsertDraft,
+} from "@/lib/utils/client-storage";
+
+const mockMoveChatToProject = jest.fn<any>();
+const mockRenameChat = jest.fn<any>();
+const mockRouterPush = jest.fn();
+const mockToastSuccess = jest.fn();
+const mockToastInfo = jest.fn();
+let mockProjects: any[] | undefined;
+let mockPathname = "/";
+// Mirrors the provider contract: chat navigation entry points advance the
+// revision synchronously, before the destination route commits.
+let mockChatNavigationRevision = 0;
+const mockInitializeChat = jest.fn(() => {
+  mockChatNavigationRevision += 1;
+});
+const mockInitializeNewChat = jest.fn(() => {
+  mockChatNavigationRevision += 1;
+});
+
+jest.mock("next/navigation", () => ({
+  useRouter: () => ({ push: mockRouterPush }),
+  usePathname: () => mockPathname,
+}));
+const mockGlobalStateActions = () => ({
+  closeSidebar: jest.fn(),
+  setChatSidebarOpen: jest.fn(),
+  initializeNewChat: mockInitializeNewChat,
+  initializeChat: mockInitializeChat,
+  getChatNavigationRevision: () => mockChatNavigationRevision,
+  setOptimisticChatId: jest.fn(),
+});
+jest.mock("@/app/contexts/GlobalState", () => ({
+  useGlobalState: () => ({
+    ...mockGlobalStateActions(),
+    optimisticChatId: null,
+  }),
+  useGlobalStateActions: mockGlobalStateActions,
+  useOptimisticChatId: () => null,
+}));
+const mockUseIsMobile = jest.fn(() => false);
+jest.mock("@/hooks/use-mobile", () => ({
+  useIsMobile: () => mockUseIsMobile(),
+}));
+jest.mock("convex/react", () => ({
+  useConvex: () => ({ query: jest.fn().mockResolvedValue("complete") }),
+  useMutation: () => mockRenameChat,
+}));
+jest.mock("@/app/hooks/useChats", () => ({
+  usePinChat: () => jest.fn(),
+  useUnpinChat: () => jest.fn(),
+}));
+jest.mock("@/app/hooks/useProjects", () => ({
+  useMoveChatToProject: () => mockMoveChatToProject,
+}));
+jest.mock("@/app/contexts/SidebarProjectList", () => ({
+  useSidebarProjectList: () => ({ projects: mockProjects }),
+}));
+jest.mock("sonner", () => ({
+  toast: {
+    loading: jest.fn(),
+    dismiss: jest.fn(),
+    success: mockToastSuccess,
+    info: mockToastInfo,
+    error: jest.fn(),
+  },
+}));
+jest.mock("../ShareDialog", () => ({
+  ShareDialog: () => null,
+}));
+jest.mock("../ProjectCreateDialog", () => ({
+  ProjectCreateDialog: ({
+    open,
+    onCreated,
+  }: {
+    open: boolean;
+    onCreated: (projectId: string, projectName: string) => void;
+  }) =>
+    open ? (
+      <button
+        type="button"
+        onClick={() => onCreated("project-new", "New target")}
+      >
+        Complete project creation
+      </button>
+    ) : null,
+}));
+jest.mock("../MoveChatToProjectDialog", () => ({
+  MoveChatToProjectDialog: ({
+    currentProjectId,
+  }: {
+    currentProjectId?: string;
+  }) => (
+    <div
+      data-testid="move-chat-to-project-dialog"
+      data-project-id={currentProjectId}
+    />
+  ),
+}));
+
+const ChatItem = require("../ChatItem")
+  .default as typeof import("../ChatItem").default;
+
+function KeyboardDragHarness({ children }: { children: ReactNode }) {
+  const sensors = useSensors(useSensor(KeyboardSensor));
+  return <DndContext sensors={sensors}>{children}</DndContext>;
+}
+
+describe("ChatItem project actions", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUseIsMobile.mockReturnValue(false);
+    mockMoveChatToProject.mockResolvedValue(true);
+    mockRenameChat.mockResolvedValue(null);
+    mockProjects = undefined;
+    mockPathname = "/";
+    clearSidebarTaskLastVisitedAt();
+  });
+
+  it("reveals an accessible move action when the row receives keyboard focus", async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Target notes"
+        projectId={"project-1" as any}
+      />,
+    );
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    const optionsButton = screen.getByRole("button", {
+      name: "Open task options",
+    });
+    expect(optionsButton).toHaveClass("size-8");
+    expect(optionsButton.querySelector("svg")).toHaveClass("size-[18px]");
+    await user.click(optionsButton);
+
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Move to project…" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("move-chat-to-project-dialog")).toHaveAttribute(
+        "data-project-id",
+        "project-1",
+      );
+    });
+  });
+
+  it("shows existing projects in a submenu instead of the move dialog", async () => {
+    const user = userEvent.setup();
+    mockProjects = [
+      {
+        _id: "project-1",
+        _creationTime: 1,
+        user_id: "user-1",
+        name: "Acme target",
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+
+    const moveTrigger = await screen.findByRole("menuitem", {
+      name: "Move to project",
+    });
+    const taskOptionsMenu = moveTrigger.closest('[role="menu"]');
+    expect(taskOptionsMenu).toHaveClass(
+      "z-[60]",
+      "min-w-52",
+      "rounded-xl",
+      "border-border/80",
+      "p-1.5",
+    );
+    expect(
+      taskOptionsMenu?.querySelectorAll('[role="separator"]'),
+    ).toHaveLength(2);
+    for (const itemName of ["Share", "Rename", "Pin", "Move to project"]) {
+      expect(screen.getByRole("menuitem", { name: itemName })).toHaveClass(
+        "h-9",
+        "gap-2.5",
+        "rounded-md",
+        "px-2.5",
+        "text-foreground",
+      );
+    }
+    const deleteItem = screen.getByRole("menuitem", { name: "Delete" });
+    expect(deleteItem).toHaveAttribute("data-variant", "destructive");
+    expect(deleteItem).toHaveClass("h-9", "px-2.5", "text-destructive");
+
+    act(() => moveTrigger.focus());
+    fireEvent.keyDown(moveTrigger, { key: "ArrowRight" });
+
+    const destinationItem = await screen.findByRole("menuitem", {
+      name: "Acme target",
+    });
+    expect(destinationItem.closest('[role="menu"]')).toHaveClass("z-[60]");
+    expect(destinationItem).toHaveClass(
+      "h-9",
+      "gap-2.5",
+      "rounded-md",
+      "px-2.5",
+      "text-foreground",
+    );
+    await user.click(destinationItem);
+
+    await waitFor(() => {
+      expect(mockMoveChatToProject).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        projectId: "project-1",
+      });
+    });
+    expect(
+      screen.queryByTestId("move-chat-to-project-dialog"),
+    ).not.toBeInTheDocument();
+    expect(mockToastSuccess).toHaveBeenCalledWith("Moved to Acme target", {
+      action: expect.objectContaining({ label: "Undo" }),
+    });
+  });
+
+  it("creates a project from the submenu and moves the task into it", async () => {
+    const user = userEvent.setup();
+    mockProjects = [
+      {
+        _id: "project-1",
+        _creationTime: 1,
+        user_id: "user-1",
+        name: "Acme target",
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    const moveTrigger = await screen.findByRole("menuitem", {
+      name: "Move to project",
+    });
+    act(() => moveTrigger.focus());
+    fireEvent.keyDown(moveTrigger, { key: "ArrowRight" });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "New project" }),
+    );
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Complete project creation",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mockMoveChatToProject).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        projectId: "project-new",
+      });
+    });
+    expect(mockToastSuccess).toHaveBeenCalledWith("Moved to New target", {
+      action: expect.objectContaining({ label: "Undo" }),
+    });
+  });
+
+  it("disables project creation while a move is in progress", async () => {
+    const user = userEvent.setup();
+    let finishMove: ((moved: boolean) => void) | undefined;
+    mockMoveChatToProject.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishMove = resolve;
+        }),
+    );
+    mockProjects = [
+      {
+        _id: "project-1",
+        _creationTime: 1,
+        user_id: "user-1",
+        name: "Acme target",
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    let moveTrigger = await screen.findByRole("menuitem", {
+      name: "Move to project",
+    });
+    act(() => moveTrigger.focus());
+    fireEvent.keyDown(moveTrigger, { key: "ArrowRight" });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Acme target" }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    moveTrigger = await screen.findByRole("menuitem", {
+      name: "Move to project",
+    });
+    act(() => moveTrigger.focus());
+    fireEvent.keyDown(moveTrigger, { key: "ArrowRight" });
+    expect(
+      await screen.findByRole("menuitem", { name: "New project" }),
+    ).toHaveAttribute("data-disabled");
+
+    await act(async () => finishMove?.(true));
+  });
+
+  it("labels the Rename Task field for keyboard and screen-reader users", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+
+    const input = await screen.findByLabelText("Task name");
+    expect(input).toHaveAttribute("name", "taskTitle");
+    expect(input).toHaveAttribute("autocomplete", "off");
+    expect(input).toHaveAttribute("placeholder", "Task name…");
+  });
+
+  it("does not persist the display-only default title when rename is unchanged", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="New Chat" />);
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+
+    expect(await screen.findByLabelText("Task name")).toHaveValue("New Task");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(mockRenameChat).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("dialog", { name: "Rename Task" }),
+    ).not.toBeInTheDocument();
+  });
+
+  async function openRenameDialog(user: ReturnType<typeof userEvent.setup>) {
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    return screen.findByLabelText("Task name");
+  }
+
+  it.each(["Recon notes", " Recon notes "])(
+    "keeps a newer incoming title when the opened draft was left untouched (%j)",
+    async (openingTitle) => {
+      const user = userEvent.setup();
+      const { rerender } = render(
+        <ChatItem id="chat-1" title={openingTitle} />,
+      );
+      expect(await openRenameDialog(user)).toHaveValue(openingTitle);
+
+      rerender(<ChatItem id="chat-1" title="Staging API recon" />);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+
+      expect(mockRenameChat).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Rename Task" }),
+        ).not.toBeInTheDocument(),
+      );
+    },
+  );
+
+  it.each([
+    ["  Exploit chain  ", "Staging API recon", "Exploit chain"],
+    ["Staging API recon", "Staging API recon", null],
+    ["Staging API recon", " Staging API recon ", null],
+  ])(
+    "saves only a draft that differs from the incoming title (%j over %j)",
+    async (draft, incomingTitle, expectedTitle) => {
+      const user = userEvent.setup();
+      const { rerender } = render(<ChatItem id="chat-1" title="Recon notes" />);
+      const input = await openRenameDialog(user);
+      rerender(<ChatItem id="chat-1" title={incomingTitle} />);
+
+      await user.clear(input);
+      await user.type(input, draft);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+
+      if (expectedTitle) {
+        expect(mockRenameChat).toHaveBeenCalledTimes(1);
+        expect(mockRenameChat).toHaveBeenCalledWith({
+          chatId: "chat-1",
+          newTitle: expectedTitle,
+        });
+      } else {
+        expect(mockRenameChat).not.toHaveBeenCalled();
+      }
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Rename Task" }),
+        ).not.toBeInTheDocument(),
+      );
+    },
+  );
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])(
+    "does not save when Enter confirms an IME candidate (%o)",
+    async (composition) => {
+      const user = userEvent.setup();
+      render(<ChatItem id="chat-1" title="Recon notes" />);
+      const input = await openRenameDialog(user);
+      await user.clear(input);
+      await user.type(input, "Exploit chain");
+
+      fireEvent.keyDown(input, { key: "Enter", ...composition });
+
+      expect(mockRenameChat).not.toHaveBeenCalled();
+      expect(
+        screen.getByRole("dialog", { name: "Rename Task" }),
+      ).toBeInTheDocument();
+
+      fireEvent.keyDown(input, { key: "Enter" });
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Rename Task" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(mockRenameChat).toHaveBeenCalledTimes(1);
+      expect(mockRenameChat).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        newTitle: "Exploit chain",
+      });
+    },
+  );
+
+  it("uses compact side padding for standard and project chat rows", () => {
+    render(
+      <>
+        <ChatItem id="chat-1" title="General notes" />
+        <ChatItem id="chat-2" title="Target notes" indentContent />
+      </>,
+    );
+
+    expect(screen.getByTestId("chat-item-chat-1")).toHaveClass(
+      "py-2",
+      "ps-2",
+      "pe-0.5",
+    );
+    expect(screen.getByTestId("chat-item-chat-2")).toHaveClass(
+      "py-2",
+      "ps-6",
+      "pe-0.5",
+    );
+    expect(screen.getByTestId("chat-item-chat-1")).not.toHaveClass("p-2");
+    expect(screen.getByTestId("chat-item-chat-2")).not.toHaveClass("p-2");
+  });
+
+  it.each(["dialog", "row"])(
+    "handles mouse drags starting in the %s",
+    async (source) => {
+      const onDragStart = jest.fn();
+      function Harness() {
+        const sensors = useSensors(
+          useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
+        );
+        return (
+          <DndContext sensors={sensors} onDragStart={onDragStart}>
+            <ChatItem id="chat-1" title="Target notes" />
+          </DndContext>
+        );
+      }
+      render(<Harness />);
+      const target =
+        source === "dialog"
+          ? await openRenameDialog(userEvent.setup())
+          : screen.getByText("Target notes");
+      // Flush the sensor's delayed document click listener cleanup before the next test.
+      jest.useFakeTimers();
+      try {
+        fireEvent.mouseDown(target, { button: 0, clientX: 10, clientY: 10 });
+        fireEvent.mouseMove(document, { clientX: 50, clientY: 10 });
+        fireEvent.mouseUp(document);
+      } finally {
+        act(() => {
+          jest.runOnlyPendingTimers();
+        });
+        jest.useRealTimers();
+      }
+      expect(onDragStart).toHaveBeenCalledTimes(source === "dialog" ? 0 : 1);
+    },
+  );
+
+  it("keeps the entire task row clickable and removes the dedicated drag handle", () => {
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    expect(row).not.toHaveAttribute("draggable");
+    expect(row).toHaveClass("cursor-pointer");
+    expect(row).toHaveAttribute("aria-roledescription", "draggable task");
+    expect(
+      screen.queryByTestId("chat-drag-handle-chat-1"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(row);
+
+    expect(mockRouterPush).toHaveBeenCalledWith("/c/chat-1");
+  });
+
+  it("does not start row navigation from the task options control", () => {
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    fireEvent.mouseEnter(row);
+    const options = screen.getByRole("button", {
+      name: "Open task options",
+    });
+
+    fireEvent.mouseDown(options, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.mouseMove(options, { clientX: 20, clientY: 0 });
+    fireEvent.mouseUp(options, { button: 0, clientX: 20, clientY: 0 });
+    fireEvent.click(options);
+
+    expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+
+  it("uses Enter to open while reserving Space for keyboard dragging", () => {
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    fireEvent.keyDown(row, { key: " " });
+    expect(mockRouterPush).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(mockRouterPush).toHaveBeenCalledWith("/c/chat-1");
+  });
+
+  it("does not open the task when Enter completes a keyboard drag", async () => {
+    render(
+      <KeyboardDragHarness>
+        <ChatItem id="chat-1" title="Target notes" />
+      </KeyboardDragHarness>,
+    );
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    fireEvent.keyDown(row, { code: "Space", key: " " });
+    await waitFor(() => expect(row).toHaveClass("opacity-50"));
+
+    fireEvent.keyDown(row, { code: "Enter", key: "Enter" });
+    await waitFor(() => expect(row).not.toHaveClass("opacity-50"));
+    expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+
+  it("does not expose desktop drag semantics on mobile", () => {
+    mockUseIsMobile.mockReturnValue(true);
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    expect(row).not.toHaveAttribute("aria-roledescription");
+    expect(row).not.toHaveAttribute("draggable");
+  });
+
+  it("keeps compact action padding after removing the drag icon", () => {
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    fireEvent.mouseEnter(row);
+    expect(
+      screen.getByText("Target notes").parentElement?.parentElement,
+    ).toHaveClass("pr-9");
+    expect(
+      screen.getByText("Target notes").parentElement?.parentElement,
+    ).not.toHaveClass("pr-[4.5rem]", "pr-[6.5rem]");
+    expect(
+      screen.queryByTestId("chat-drag-handle-chat-1"),
+    ).not.toBeInTheDocument();
+    expect(row).not.toHaveAttribute("draggable");
+    expect(
+      screen.getByRole("button", { name: "Open task options" }),
+    ).toBeVisible();
+  });
+
+  it("centers the streaming indicator in the task action slot", () => {
+    render(<ChatItem id="chat-1" title="Running task" isStreaming />);
+
+    const streamingIcon = screen.getByTestId("chat-item-streaming-icon");
+    expect(streamingIcon).toHaveClass("motion-reduce:animate-none");
+    expect(streamingIcon.parentElement).toHaveClass(
+      "flex",
+      "size-8",
+      "items-center",
+      "justify-center",
+    );
+    expect(
+      screen.getByText("Running task").parentElement?.parentElement,
+    ).toHaveClass("pr-9");
+  });
+
+  it("shows the input status without a completion dot", () => {
+    markSidebarTaskVisited("chat-1", 1_000);
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Question about target"
+        needsInputReason="reply"
+        lastRunFinishedAt={2_000}
+      />,
+    );
+
+    expect(screen.getByTestId("chat-item-needs-input")).toHaveTextContent(
+      "Input",
+    );
+    expect(screen.getByTestId("chat-item-needs-input")).toHaveAttribute(
+      "data-reason",
+      "reply",
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /needs input: agent asked a question/,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("chat-item-unread-completion-indicator"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows a completion dot when the server finish time is newer than the local visit", async () => {
+    markSidebarTaskVisited("chat-1", 1_000);
+    const view = render(
+      <ChatItem
+        id="chat-1"
+        title="Background task"
+        isStreaming
+        lastRunFinishedAt={1_000}
+      />,
+    );
+
+    expect(screen.getByTestId("chat-item-streaming-icon")).toBeInTheDocument();
+
+    view.rerender(
+      <ChatItem
+        id="chat-1"
+        title="Background task"
+        lastRunFinishedAt={2_000}
+      />,
+    );
+
+    const completionIndicator = await screen.findByTestId(
+      "chat-item-unread-completion-indicator",
+    );
+    expect(completionIndicator).toHaveAttribute("aria-label", "Task finished");
+    expect(screen.queryByTestId("chat-item-streaming-icon")).toBeNull();
+    expect(screen.getByRole("button", { name: /with unread result/ })).toBe(
+      screen.getByTestId("chat-item-chat-1"),
+    );
+    expect(
+      screen.getByText("Background task").parentElement?.parentElement,
+    ).toHaveClass("pr-9");
+
+    fireEvent.click(screen.getByTestId("chat-item-chat-1"));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("chat-item-unread-completion-indicator"),
+      ).not.toBeInTheDocument();
+    });
+    expect(readSidebarTaskLastVisitedAt("chat-1")).toBeGreaterThanOrEqual(
+      2_000,
+    );
+  });
+
+  it("does not show a completion dot while the user is viewing the task", () => {
+    markSidebarTaskVisited("chat-1", 1_000);
+    mockPathname = "/c/chat-1";
+    render(
+      <ChatItem id="chat-1" title="Visible task" lastRunFinishedAt={2_000} />,
+    );
+
+    expect(
+      screen.queryByTestId("chat-item-unread-completion-indicator"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("treats a task with no local visit as already read", () => {
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Historical task"
+        lastRunFinishedAt={2_000}
+      />,
+    );
+
+    expect(
+      screen.queryByTestId("chat-item-unread-completion-indicator"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("reserves space for streaming and task actions on mobile", () => {
+    mockUseIsMobile.mockReturnValue(true);
+    render(<ChatItem id="chat-1" title="Running task" isStreaming />);
+
+    expect(
+      screen.getByText("Running task").parentElement?.parentElement,
+    ).toHaveClass("pr-[4.5rem]");
+    expect(
+      screen.getByRole("button", { name: "Open task options" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("chat-item-streaming-icon")).toBeInTheDocument();
+  });
+
+  it("hides the passive pin icon while keeping the unpin action", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Pinned target" isPinned />);
+
+    expect(screen.queryByTestId("chat-item-pin-icon")).not.toBeInTheDocument();
+
+    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+
+    expect(
+      await screen.findByRole("menuitem", { name: "Unpin" }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("ChatItem delete navigation", () => {
+  const originalFetch = global.fetch;
+  let finishDeleteRequest: (() => void) | undefined;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUseIsMobile.mockReturnValue(false);
+    mockProjects = undefined;
+    mockChatNavigationRevision = 0;
+    finishDeleteRequest = undefined;
+    clearAllDrafts();
+    upsertDraft("chat-a", "Unsent fixture text");
+    // The DELETE request stays in flight until the test settles it, so the
+    // real deletion hook keeps awaiting while the route changes.
+    global.fetch = jest.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishDeleteRequest = () =>
+            resolve({ ok: true, text: async () => "" } as Response);
+        }),
+    ) as typeof fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    mockPathname = "/";
+    window.history.replaceState(null, "", "/");
+  });
+
+  function commitRoute(path: string) {
+    mockPathname = path;
+    window.history.pushState(null, "", path);
+  }
+
+  function renderRows(ids: Array<"chat-a" | "chat-b">) {
+    const rows = (visible: typeof ids) => (
+      <>
+        {visible.map((id) => (
+          <ChatItem
+            key={id}
+            id={id}
+            title={id === "chat-a" ? "Task A" : "Task B"}
+          />
+        ))}
+      </>
+    );
+    const view = render(rows(ids));
+    return {
+      rerenderRows: (visible: typeof ids) => view.rerender(rows(visible)),
+    };
+  }
+
+  async function startDeletingTaskA(user: ReturnType<typeof userEvent.setup>) {
+    const row = screen.getByRole("button", { name: "Open task: Task A" });
+    fireEvent.focus(row);
+    await user.click(
+      within(row).getByRole("button", { name: "Open task options" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() =>
+      expect(global.fetch).toHaveBeenCalledWith("/api/chat/chat-a", {
+        method: "DELETE",
+      }),
+    );
+  }
+
+  async function finishDeletingTaskA() {
+    await act(async () => finishDeleteRequest?.());
+    // Draft removal runs in the same continuation as the navigation decision.
+    await waitFor(() => expect(getDraftContentById("chat-a")).toBeNull());
+  }
+
+  it("returns home once when the deleted task still owns navigation", async () => {
+    const user = userEvent.setup();
+    commitRoute("/c/chat-a");
+    const { rerenderRows } = renderRows(["chat-a"]);
+
+    await startDeletingTaskA(user);
+    rerenderRows([]);
+    await finishDeletingTaskA();
+
+    expect(mockInitializeNewChat).toHaveBeenCalledTimes(1);
+    expect(mockRouterPush).toHaveBeenCalledTimes(1);
+    expect(mockRouterPush).toHaveBeenCalledWith("/");
+  });
+
+  it("keeps a route committed to another task while deletion finishes", async () => {
+    const user = userEvent.setup();
+    commitRoute("/c/chat-a");
+    const { rerenderRows } = renderRows(["chat-a", "chat-b"]);
+
+    await startDeletingTaskA(user);
+    commitRoute("/c/chat-b");
+    rerenderRows(["chat-a", "chat-b"]);
+    await finishDeletingTaskA();
+
+    expect(mockInitializeNewChat).not.toHaveBeenCalled();
+    expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newer task navigation that has not committed after the deleted row disappears", async () => {
+    const user = userEvent.setup();
+    commitRoute("/c/chat-a");
+    const { rerenderRows } = renderRows(["chat-a", "chat-b"]);
+
+    await startDeletingTaskA(user);
+    rerenderRows(["chat-b"]);
+    await user.click(screen.getByRole("button", { name: "Open task: Task B" }));
+    await finishDeletingTaskA();
+
+    expect(mockInitializeChat).toHaveBeenCalledWith("chat-b");
+    expect(mockInitializeNewChat).not.toHaveBeenCalled();
+    expect(mockRouterPush.mock.calls).toEqual([["/c/chat-b"]]);
+  });
+
+  it("does not reset the active task when deleting another task", async () => {
+    const user = userEvent.setup();
+    commitRoute("/c/chat-b");
+    renderRows(["chat-a", "chat-b"]);
+
+    await startDeletingTaskA(user);
+    await finishDeletingTaskA();
+
+    expect(mockInitializeNewChat).not.toHaveBeenCalled();
+    expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+});

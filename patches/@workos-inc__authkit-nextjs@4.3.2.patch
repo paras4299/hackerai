@@ -1,0 +1,1047 @@
+diff --git a/dist/esm/actions.js b/dist/esm/actions.js
+index 48babd8e1868c58577252b8a27660fcb73e7ef98..a509a45cca12657424e836e5f13c53ea0594fbda 100644
+--- a/dist/esm/actions.js
++++ b/dist/esm/actions.js
+@@ -13,6 +13,243 @@ function sanitize(value) {
+     const { accessToken, ...sanitized } = value;
+     return sanitized;
+ }
++const getStringValue = (value, key) => {
++    const fieldValue = value[key];
++    return typeof fieldValue === 'string' ? fieldValue : null;
++};
++const collectAuthErrorText = (value, seen = new Set(), depth = 0) => {
++    if (typeof value === 'string') {
++        return value;
++    }
++    if (!value || typeof value !== 'object' || depth > 4 || seen.has(value)) {
++        return '';
++    }
++    seen.add(value);
++    const record = value;
++    const rawData = record.rawData && typeof record.rawData === 'object'
++        ? record.rawData
++        : {};
++    return [
++        getStringValue(record, 'name'),
++        getStringValue(record, 'message'),
++        getStringValue(record, 'error'),
++        getStringValue(record, 'errorDescription'),
++        getStringValue(record, 'error_description'),
++        getStringValue(rawData, 'error'),
++        getStringValue(rawData, 'errorDescription'),
++        getStringValue(rawData, 'error_description'),
++        collectAuthErrorText(record.cause, seen, depth + 1),
++    ].filter((text) => Boolean(text)).join('\n');
++};
++const isEndedSessionRefreshError = (value) => {
++    const errorText = collectAuthErrorText(value).toLowerCase();
++    return errorText.includes('invalid_grant') && (errorText.includes('session has already ended') ||
++        errorText.includes('session ended due to inactivity'));
++};
++const isInvalidRefreshTokenError = (value) => {
++    if (!value || typeof value !== "object")
++        return false;
++    const record = value;
++    if (record.name === "TokenRefreshError" && record.isTransient !== false) {
++        return false;
++    }
++    const cause = record.name === "TokenRefreshError" ? record.cause : record;
++    if (!cause || typeof cause !== "object")
++        return false;
++    const provider = cause;
++    return (provider.status === 400 &&
++        provider.error === "invalid_grant" &&
++        provider.errorDescription === "Invalid refresh token.");
++};
++const REFRESH_FAILURE_KINDS = new Set([
++    'Error',
++    'TypeError',
++    'AbortError',
++    'TimeoutError',
++    'AuthKitError',
++    'TokenRefreshError',
++    'OauthException',
++    'BadRequestException',
++    'AuthenticationException',
++    'UnauthorizedException',
++    'GenericServerException',
++    'RateLimitExceededException',
++]);
++const REFRESH_FAILURE_CODES = new Set([
++    'ECONNRESET',
++    'ECONNREFUSED',
++    'ENOTFOUND',
++    'EAI_AGAIN',
++    'ETIMEDOUT',
++    'UND_ERR_CONNECT_TIMEOUT',
++    'UND_ERR_SOCKET',
++    'invalid_grant',
++    'invalid_client',
++    'invalid_request',
++    'unauthorized_client',
++    'unsupported_grant_type',
++    'access_denied',
++    'temporarily_unavailable',
++    'server_error',
++]);
++const describeRefreshFailure = (value) => {
++    if (!value || typeof value !== 'object')
++        return ['non_error', null, 'absent', 'none'];
++    try {
++        const record = value;
++        const { name, status } = record;
++        const codes = [record.code, record.error];
++        const code = codes.find((candidate) => typeof candidate === 'string' && REFRESH_FAILURE_CODES.has(candidate));
++        const validStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599;
++        return [
++            typeof name === 'string' && REFRESH_FAILURE_KINDS.has(name) ? name : 'other_error',
++            validStatus ? status : null,
++            status == null
++                ? 'absent'
++                : typeof status !== 'number'
++                    ? 'non_numeric'
++                    : !Number.isInteger(status)
++                        ? 'non_integer'
++                        : validStatus
++                            ? 'integer'
++                            : 'out_of_range',
++            typeof code === 'string' ? code : codes.every((candidate) => candidate == null) ? 'none' : 'other',
++        ];
++    }
++    catch {
++        return ['unreadable', null, 'unreadable', 'unreadable'];
++    }
++};
++// Opaque WorkOS response correlation IDs: a canonical UUID or ULID with an
++// optional fixed prefix. Unknown formats are dropped rather than forwarded.
++const RATE_LIMIT_REQUEST_ID = /^(?:req_|request_)?(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
++const isRateLimitRequestId = (value) => typeof value === 'string' && value.length <= 64 && RATE_LIMIT_REQUEST_ID.test(value);
++const isRateLimitRetryAfter = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 86400;
++const readRateLimitField = (record, key, isValid, emptyValue) => {
++    try {
++        const value = record[key];
++        if (value == null || value === emptyValue)
++            return [null, 'absent'];
++        return isValid(value) ? [value, 'valid'] : [null, 'invalid'];
++    }
++    catch {
++        return [null, 'unreadable'];
++    }
++};
++const isRateLimitFailure = ([kind, status]) => kind === 'RateLimitExceededException' && status === 429;
++// WorkOS session IDs: a fixed prefix and ULID. Other values are never hashed.
++const RATE_LIMIT_SESSION_ID = /^session_[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
++const RATE_LIMIT_SESSION_DOMAIN = 'hackerai:auth-refresh-429-session:v1:';
++/**
++ * One-way fingerprint of the original session the SDK already attached to its
++ * TokenRefreshError. Emits only a truncated SHA-256 digest, never the ID.
++ */
++const getRateLimitSession = async (record) => {
++    let sessionId;
++    try {
++        sessionId = record.sessionId;
++    }
++    catch {
++        return [null, 'unreadable'];
++    }
++    if (sessionId == null)
++        return [null, 'absent'];
++    if (typeof sessionId !== 'string' || !RATE_LIMIT_SESSION_ID.test(sessionId))
++        return [null, 'unrecognized'];
++    try {
++        const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(RATE_LIMIT_SESSION_DOMAIN + sessionId));
++        const hex = Array.from(new Uint8Array(digest, 0, 16), (byte) => byte.toString(16).padStart(2, '0'));
++        return [hex.join(''), 'valid'];
++    }
++    catch {
++        return [null, 'crypto_unavailable'];
++    }
++};
++/**
++ * Fixed, primitive-only metadata for the existing nonterminal refresh warning.
++ * Reads the thrown value and at most one cause; never copies provider text.
++ */
++const getRefreshFailureDiagnostics = async (error) => {
++    const root = describeRefreshFailure(error);
++    const record = error && typeof error === 'object' ? error : null;
++    let cause = ['none', null, 'absent', 'none'];
++    let firstCause;
++    let isTransient = 'absent';
++    if (record) {
++        try {
++            firstCause = record.cause;
++            if (firstCause != null && firstCause !== error)
++                cause = describeRefreshFailure(firstCause);
++        }
++        catch {
++            cause = ['unreadable', null, 'unreadable', 'unreadable'];
++        }
++        try {
++            const value = record.isTransient;
++            isTransient = typeof value === 'boolean' ? value : value === undefined ? 'absent' : 'other';
++        }
++        catch {
++            isTransient = 'unreadable';
++        }
++    }
++    // Only an already-projected WorkOS 429, preferring the immediate cause.
++    const rateLimited = isRateLimitFailure(cause) ? firstCause : isRateLimitFailure(root) ? error : null;
++    let rateLimit = {};
++    if (rateLimited) {
++        const rateLimitRecord = rateLimited;
++        // WorkOS sets requestID to '' when the response has no X-Request-ID.
++        const [requestId, requestIdShape] = readRateLimitField(rateLimitRecord, 'requestID', isRateLimitRequestId, '');
++        const [retryAfter, retryAfterShape] = readRateLimitField(rateLimitRecord, 'retryAfter', isRateLimitRetryAfter);
++        // Only the SDK's TokenRefreshError carries the original session.
++        const [sessionFingerprint, sessionShape] = root[0] === 'TokenRefreshError' && record ? await getRateLimitSession(record) : [null, 'absent'];
++        rateLimit = {
++            auth_action_refresh_rate_limit_diagnostic_version: 1,
++            auth_action_refresh_rate_limit_request_id: requestId,
++            auth_action_refresh_rate_limit_request_id_shape: requestIdShape,
++            auth_action_refresh_rate_limit_retry_after_seconds: retryAfter,
++            auth_action_refresh_rate_limit_retry_after_shape: retryAfterShape,
++            auth_action_refresh_rate_limit_session_diagnostic_version: 1,
++            auth_action_refresh_rate_limit_session_fingerprint: sessionFingerprint,
++            auth_action_refresh_rate_limit_session_shape: sessionShape,
++        };
++    }
++    return JSON.stringify({
++        event: 'auth.access_token_refresh_failed',
++        boundary: 'server_action',
++        auth_action_refresh_diagnostic_version: 1,
++        auth_action_refresh_error_kind: root[0],
++        auth_action_refresh_error_status: root[1],
++        auth_action_refresh_error_status_shape: root[2],
++        auth_action_refresh_error_code: root[3],
++        auth_action_refresh_cause_kind: cause[0],
++        auth_action_refresh_cause_status: cause[1],
++        auth_action_refresh_cause_status_shape: cause[2],
++        auth_action_refresh_cause_code: cause[3],
++        auth_action_refresh_is_transient: isTransient,
++        ...rateLimit,
++    });
++};
++/**
++ * Client-invoked server actions run after middleware, so a session can end
++ * between the middleware check and the action's refresh. Treat only WorkOS's
++ * exact ended-session or terminal invalid-refresh-token response as signed out; all other auth errors still fail
++ * visibly so configuration, provider, and authorization defects are not hidden.
++ */
++async function recoverEndedSession(loadAuth, fallback) {
++    try {
++        return await loadAuth();
++    }
++    catch (error) {
++        if (isInvalidRefreshTokenError(error)) {
++            console.warn(JSON.stringify({ event: 'auth.invalid_refresh_token', boundary: 'server_action' }));
++            return fallback;
++        }
++        if (!isEndedSessionRefreshError(error)) {
++            throw error;
++        }
++        return fallback;
++    }
++}
+ /**
+  * This action is only accessible to authenticated users,
+  * there is no need to check the session here as the middleware will
+@@ -29,7 +266,7 @@ export const getOrganizationAction = async (organizationId) => {
+     // authenticated within. The WorkOS client uses the app's API key, which can
+     // read any organization in the environment, so without this check any caller
+     // could fetch arbitrary organizations by ID (authorization bypass / IDOR).
+-    const { user, organizationId: sessionOrganizationId } = await withAuth();
++    const { user, organizationId: sessionOrganizationId } = await recoverEndedSession(() => withAuth(), { user: null });
+     if (!user || sessionOrganizationId !== organizationId) {
+         return null;
+     }
+@@ -43,7 +280,7 @@ export const getAuthAction = async (options) => {
+     // would call redirect() to an external URL, which causes CORS errors when
+     // invoked via a client-side fetch. Instead, return the sign-in URL so the
+     // client can redirect via window.location.href.
+-    const auth = await withAuth();
++    const auth = await recoverEndedSession(() => withAuth(), { user: null });
+     const sanitized = sanitize(auth);
+     if (options?.ensureSignedIn && !auth.user) {
+         const signInUrl = await getSignInUrl();
+@@ -51,10 +288,11 @@ export const getAuthAction = async (options) => {
+     }
+     return sanitized;
+ };
+-export const refreshAuthAction = async ({ ensureSignedIn, organizationId, }) => {
++export const refreshAuthAction = async (options) => {
++    const { ensureSignedIn, organizationId } = options ?? {};
+     // Never pass ensureSignedIn to refreshSession from a server action for the
+     // same CORS reason as getAuthAction above.
+-    const auth = await refreshSession({ organizationId });
++    const auth = await recoverEndedSession(() => refreshSession({ organizationId }), { user: null });
+     const sanitized = sanitize(auth);
+     if (ensureSignedIn && !auth.user) {
+         const signInUrl = await getSignInUrl();
+@@ -63,14 +301,14 @@ export const refreshAuthAction = async ({ ensureSignedIn, organizationId, }) =>
+     return sanitized;
+ };
+ export const switchToOrganizationAction = async (organizationId, options) => {
+-    return sanitize(await switchToOrganization(organizationId, options));
++    return sanitize(await recoverEndedSession(() => switchToOrganization(organizationId, options), { user: null }));
+ };
+ /**
+  * This action is used to get the access token from the auth object.
+  * It is used to fetch the access token from the server.
+  */
+ export async function getAccessTokenAction() {
+-    const auth = await withAuth();
++    const auth = await recoverEndedSession(() => withAuth(), { user: null });
+     return auth.accessToken;
+ }
+ /**
+@@ -86,7 +324,14 @@ export async function refreshAccessTokenAction() {
+         return { accessToken: auth.accessToken };
+     }
+     catch (error) {
+-        console.warn('Failed to refresh access token:', error instanceof Error ? error.message : String(error));
++        if (isInvalidRefreshTokenError(error)) {
++            console.warn(JSON.stringify({ event: 'auth.invalid_refresh_token', boundary: 'server_action' }));
++            return { accessToken: undefined };
++        }
++        if (isEndedSessionRefreshError(error)) {
++            return { accessToken: undefined };
++        }
++        console.warn('Failed to refresh access token:', error instanceof Error ? error.message : String(error), await getRefreshFailureDiagnostics(error));
+         return {
+             accessToken: undefined,
+             error: 'Failed to refresh access token',
+diff --git a/dist/esm/session.js b/dist/esm/session.js
+index 33445c94c1cb3f8d1f510b0a6914b628e29fac40..fafd2826a1aa492ce4534426bf11acb9438397db 100644
+--- a/dist/esm/session.js
++++ b/dist/esm/session.js
+@@ -106,6 +106,15 @@ async function updateSessionMiddleware(request, debug, middlewareAuth, redirectU
+     return handleAuthkitHeaders(request, headers);
+ }
+ async function updateSession(request, options = { debug: false }) {
++    const reportPhase = (phase) => {
++        try {
++            options.onSessionPhase?.(phase);
++        }
++        catch {
++            // Diagnostics cannot affect authentication.
++        }
++    };
++    reportPhase('read_cookie');
+     const session = await getSessionFromCookie(request);
+     // Since we're setting the headers in the response, we need to create a new Headers object without copying
+     // the request headers.
+@@ -127,6 +136,7 @@ async function updateSession(request, options = { debug: false }) {
+         if (options.debug) {
+             console.log('No session found from cookie');
+         }
++        reportPhase('prepare_anonymous_response');
+         const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
+             returnPathname: getReturnPathname(request.url),
+             redirectUri: options.redirectUri || WORKOS_REDIRECT_URI,
+@@ -140,6 +150,7 @@ async function updateSession(request, options = { debug: false }) {
+             authorizationUrl,
+         };
+     }
++    reportPhase('verify_access_token');
+     const hasValidSession = await verifyAccessToken(session.accessToken);
+     const isExpiring = hasValidSession && isTokenExpiring(session.accessToken, options.refreshBufferSeconds);
+     const cookieName = WORKOS_COOKIE_NAME || 'wos-session';
+@@ -175,6 +186,8 @@ async function updateSession(request, options = { debug: false }) {
+     if (hasValidSession && !isExpiring) {
+         return respondWithCurrentToken();
+     }
++    // Diagnostic only: records how far this request's refresh got before a failure.
++    let refreshStage = 'before_refresh_request';
+     try {
+         if (options.debug) {
+             // istanbul ignore next
+@@ -183,11 +196,15 @@ async function updateSession(request, options = { debug: false }) {
+                 : `Session invalid. ${session.accessToken ? `Refreshing access token that ends in ${session.accessToken.slice(-10)}` : 'Access token missing.'}`);
+         }
+         const { org_id: organizationIdFromAccessToken } = decodeJwt(session.accessToken);
++        refreshStage = 'refresh_request';
++        reportPhase('refresh_request');
+         const { accessToken, refreshToken, user, impersonator, authenticationMethod } = await getWorkOS().userManagement.authenticateWithRefreshToken({
+             clientId: WORKOS_CLIENT_ID,
+             refreshToken: session.refreshToken,
+             organizationId: organizationIdFromAccessToken,
+         });
++        refreshStage = 'after_refresh_response';
++        reportPhase('finish_refresh');
+         if (options.debug) {
+             console.log('Session successfully refreshed');
+         }
+@@ -264,7 +281,8 @@ async function updateSession(request, options = { debug: false }) {
+                 newRequestHeaders.append('Set-Cookie', deleteJwtCookie);
+             }
+         }
+-        options.onSessionRefreshError?.({ error: e, request, isTransient });
++        reportPhase('prepare_refresh_fallback');
++        options.onSessionRefreshError?.({ error: e, request, isTransient, refreshStage });
+         const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
+             returnPathname: getReturnPathname(request.url),
+             redirectUri: options.redirectUri || WORKOS_REDIRECT_URI,
+diff --git a/dist/esm/types/actions.d.ts b/dist/esm/types/actions.d.ts
+index 2ad3f32e5f275becdf7b076f0de253cdd52aab58..f81a1be45a32b1181d42059514d9c759e861d431 100644
+--- a/dist/esm/types/actions.d.ts
++++ b/dist/esm/types/actions.d.ts
+@@ -30,10 +30,10 @@ export declare const getAuthAction: (options?: {
+     featureFlags?: string[] | undefined;
+     impersonator?: import("./interfaces.js").Impersonator | undefined;
+ }>;
+-export declare const refreshAuthAction: ({ ensureSignedIn, organizationId, }: {
++export declare const refreshAuthAction: (options?: {
+     ensureSignedIn?: boolean;
+     organizationId?: string;
+-}) => Promise<Omit<UserInfo | NoUserInfo, "accessToken"> | {
++} | null) => Promise<Omit<UserInfo | NoUserInfo, "accessToken"> | {
+     signInUrl: string;
+     organizationId?: string | undefined;
+     role?: string | undefined;
+diff --git a/dist/esm/types/interfaces.d.ts b/dist/esm/types/interfaces.d.ts
+index d82fd847dc74bac022339c79d3c876ec58719864..f0465d6580fcb84cd5b9ab3f33311f5f07e286b5 100644
+--- a/dist/esm/types/interfaces.d.ts
++++ b/dist/esm/types/interfaces.d.ts
+@@ -136,6 +136,10 @@ export interface AuthkitOptions {
+      * a total lifetime of 5 minutes or less). Set to `0` to disable.
+      */
+     refreshBufferSeconds?: number;
++    /** Synchronous diagnostics for the pending session step. Receives only a phase label. */
++    onSessionPhase?: (
++        phase: 'read_cookie' | 'prepare_anonymous_response' | 'verify_access_token' | 'refresh_request' | 'finish_refresh' | 'prepare_refresh_fallback',
++    ) => undefined;
+     onSessionRefreshSuccess?: (data: {
+         accessToken: string;
+         user: User;
+@@ -151,6 +155,12 @@ export interface AuthkitOptions {
+          * session cookie is preserved for a later retry instead of being cleared.
+          */
+         isTransient: boolean;
++        /**
++         * Diagnostic only: the last refresh step this request reached before the
++         * failure. `refresh_request` means the WorkOS refresh call was awaited, not
++         * that no HTTP response arrived.
++         */
++        refreshStage?: 'before_refresh_request' | 'refresh_request' | 'after_refresh_response';
+     }) => void | Promise<void>;
+ }
+ export interface AuthkitResponse {
+diff --git a/dist/esm/workos.js b/dist/esm/workos.js
+index 26264bcb36c25f8ba434446ea39c86677a540b11..abddff78f370bb8bf9122760a913b02d0607ec09 100644
+--- a/dist/esm/workos.js
++++ b/dist/esm/workos.js
+@@ -6,15 +6,57 @@ const options = {
+     apiHostname: WORKOS_API_HOSTNAME,
+     https: WORKOS_API_HTTPS ? WORKOS_API_HTTPS === 'true' : true,
+     port: WORKOS_API_PORT ? parseInt(WORKOS_API_PORT) : undefined,
++    // HackerAI: fail a stalled request-path call fast instead of the SDK's
++    // 60s per attempt plus 3 retries. Keep equal to WORKOS_REQUEST_TIMEOUT_MS
++    // and WORKOS_REQUEST_MAX_RETRIES in app/api/workos.ts.
++    timeout: 4000,
++    maxRetries: 1,
+     appInfo: {
+         name: 'authkit/nextjs',
+         version: VERSION,
+     },
+ };
++const isRefreshTokenGrant = (url, method, body) => {
++    if (method !== 'POST' || typeof url !== 'string' || typeof body !== 'string')
++        return false;
++    if (!/\/user_management\/authenticate(?:[?#]|$)/.test(url))
++        return false;
++    try {
++        return JSON.parse(body)?.grant_type === 'refresh_token';
++    }
++    catch {
++        return false;
++    }
++};
++/**
++ * HackerAI: WorkOS can rate-limit a refresh with `Retry-After: 0`, which the SDK
++ * honors by retrying at once. For the refresh-token grant only, treat a zero or
++ * already elapsed delay like a missing header so the one retry uses the SDK's own
++ * jittered backoff. Positive delays, the retry cap, timeouts and the final error
++ * (including its `retryAfter`) are unchanged, as is every other WorkOS request.
++ * If the SDK's client shape changes, the SDK's behavior applies unmodified.
++ */
++function backOffImmediateRefreshRetry(workos) {
++    const client = workos.client;
++    const { fetchRequestWithRetry, sleep } = client ?? {};
++    if (!client || typeof fetchRequestWithRetry !== 'function' || typeof sleep !== 'function')
++        return workos;
++    // Per-call view of the client: no state is shared between concurrent requests.
++    const refreshClient = Object.create(client, {
++        sleep: {
++            value: (retryAttempt, retryAfterMs) => sleep(retryAttempt, retryAfterMs === 0 ? null : retryAfterMs),
++        },
++    });
++    client.fetchRequestWithRetry = function (url, method, body, ...rest) {
++        const target = isRefreshTokenGrant(url, method, body) ? refreshClient : this;
++        return fetchRequestWithRetry.call(target, url, method, body, ...rest);
++    };
++    return workos;
++}
+ /**
+  * Create a WorkOS instance with the provided API key and options.
+  * If an instance already exists, it returns the existing instance.
+  * @returns The WorkOS instance.
+  */
+-export const getWorkOS = lazy(() => new WorkOS(WORKOS_API_KEY, options));
++export const getWorkOS = lazy(() => backOffImmediateRefreshRetry(new WorkOS(WORKOS_API_KEY, options)));
+ //# sourceMappingURL=workos.js.map
+diff --git a/src/actions.spec.ts b/src/actions.spec.ts
+index ff854d7d749c51a2c07f2b3ee3ef6f88f5aa8a99..619eacf8391e0048fbd5f0c3940d4b664cc97b71 100644
+--- a/src/actions.spec.ts
++++ b/src/actions.spec.ts
+@@ -152,6 +152,13 @@ describe('actions', () => {
+   });
+ 
+   describe('refreshAuthAction', () => {
++    it.each([undefined, null])('treats a %s options payload as default refresh options', async (options) => {
++      const result = await refreshAuthAction(options);
++
++      expect(refreshSession).toHaveBeenCalledWith({ organizationId: undefined });
++      expect(result).toEqual({ user: 'testUser', sessionId: 'session_123' });
++    });
++
+     it('should refresh session', async () => {
+       const params = { ensureSignedIn: false, organizationId: 'org_123' };
+       const result = await refreshAuthAction(params);
+diff --git a/src/actions.ts b/src/actions.ts
+index dbc84f49ce8960ac2c88d31e6f98d60af4deab90..8f28c43e3f3ebeee2f6c9d890c2a59a199a7a22d 100644
+--- a/src/actions.ts
++++ b/src/actions.ts
+@@ -22,6 +22,274 @@ function sanitize<T extends UserInfo | NoUserInfo>(value: T) {
+   return sanitized;
+ }
+ 
++const getStringValue = (value: Record<string, unknown>, key: string): string | null => {
++  const fieldValue = value[key];
++  return typeof fieldValue === 'string' ? fieldValue : null;
++};
++
++const collectAuthErrorText = (value: unknown, seen = new Set<unknown>(), depth = 0): string => {
++  if (typeof value === 'string') {
++    return value;
++  }
++
++  if (!value || typeof value !== 'object' || depth > 4 || seen.has(value)) {
++    return '';
++  }
++  seen.add(value);
++
++  const record = value as Record<string, unknown>;
++  const rawData = record.rawData && typeof record.rawData === 'object'
++    ? record.rawData as Record<string, unknown>
++    : {};
++
++  return [
++    getStringValue(record, 'name'),
++    getStringValue(record, 'message'),
++    getStringValue(record, 'error'),
++    getStringValue(record, 'errorDescription'),
++    getStringValue(record, 'error_description'),
++    getStringValue(rawData, 'error'),
++    getStringValue(rawData, 'errorDescription'),
++    getStringValue(rawData, 'error_description'),
++    collectAuthErrorText(record.cause, seen, depth + 1),
++  ].filter((text): text is string => Boolean(text)).join('\n');
++};
++
++const isEndedSessionRefreshError = (value: unknown): boolean => {
++  const errorText = collectAuthErrorText(value).toLowerCase();
++  return errorText.includes('invalid_grant') && (
++    errorText.includes('session has already ended') ||
++    errorText.includes('session ended due to inactivity')
++  );
++};
++
++const isInvalidRefreshTokenError = (value: unknown): boolean => {
++  if (!value || typeof value !== "object") return false;
++  const record = value as Record<string, unknown>;
++  if (record.name === "TokenRefreshError" && record.isTransient !== false) {
++    return false;
++  }
++  const cause = record.name === "TokenRefreshError" ? record.cause : record;
++  if (!cause || typeof cause !== "object") return false;
++  const provider = cause as Record<string, unknown>;
++  return (
++    provider.status === 400 &&
++    provider.error === "invalid_grant" &&
++    provider.errorDescription === "Invalid refresh token."
++  );
++};
++
++const REFRESH_FAILURE_KINDS = new Set([
++  'Error',
++  'TypeError',
++  'AbortError',
++  'TimeoutError',
++  'AuthKitError',
++  'TokenRefreshError',
++  'OauthException',
++  'BadRequestException',
++  'AuthenticationException',
++  'UnauthorizedException',
++  'GenericServerException',
++  'RateLimitExceededException',
++]);
++
++const REFRESH_FAILURE_CODES = new Set([
++  'ECONNRESET',
++  'ECONNREFUSED',
++  'ENOTFOUND',
++  'EAI_AGAIN',
++  'ETIMEDOUT',
++  'UND_ERR_CONNECT_TIMEOUT',
++  'UND_ERR_SOCKET',
++  'invalid_grant',
++  'invalid_client',
++  'invalid_request',
++  'unauthorized_client',
++  'unsupported_grant_type',
++  'access_denied',
++  'temporarily_unavailable',
++  'server_error',
++]);
++
++type RefreshFailureDescription = [kind: string, status: number | null, statusShape: string, code: string];
++
++const describeRefreshFailure = (value: unknown): RefreshFailureDescription => {
++  if (!value || typeof value !== 'object') return ['non_error', null, 'absent', 'none'];
++  try {
++    const record = value as Record<string, unknown>;
++    const { name, status } = record;
++    const codes = [record.code, record.error];
++    const code = codes.find((candidate) => typeof candidate === 'string' && REFRESH_FAILURE_CODES.has(candidate));
++    const validStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599;
++    return [
++      typeof name === 'string' && REFRESH_FAILURE_KINDS.has(name) ? name : 'other_error',
++      validStatus ? status : null,
++      status == null
++        ? 'absent'
++        : typeof status !== 'number'
++          ? 'non_numeric'
++          : !Number.isInteger(status)
++            ? 'non_integer'
++            : validStatus
++              ? 'integer'
++              : 'out_of_range',
++      typeof code === 'string' ? code : codes.every((candidate) => candidate == null) ? 'none' : 'other',
++    ];
++  } catch {
++    return ['unreadable', null, 'unreadable', 'unreadable'];
++  }
++};
++
++// Opaque WorkOS response correlation IDs: a canonical UUID or ULID with an
++// optional fixed prefix. Unknown formats are dropped rather than forwarded.
++const RATE_LIMIT_REQUEST_ID =
++  /^(?:req_|request_)?(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
++
++const isRateLimitRequestId = (value: unknown): value is string =>
++  typeof value === 'string' && value.length <= 64 && RATE_LIMIT_REQUEST_ID.test(value);
++
++const isRateLimitRetryAfter = (value: unknown): value is number =>
++  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 86400;
++
++type RateLimitField<T> = [value: T | null, shape: 'absent' | 'valid' | 'invalid' | 'unreadable'];
++
++const readRateLimitField = <T>(
++  record: Record<string, unknown>,
++  key: string,
++  isValid: (value: unknown) => value is T,
++  emptyValue?: unknown,
++): RateLimitField<T> => {
++  try {
++    const value = record[key];
++    if (value == null || value === emptyValue) return [null, 'absent'];
++    return isValid(value) ? [value, 'valid'] : [null, 'invalid'];
++  } catch {
++    return [null, 'unreadable'];
++  }
++};
++
++const isRateLimitFailure = ([kind, status]: RefreshFailureDescription): boolean =>
++  kind === 'RateLimitExceededException' && status === 429;
++
++// WorkOS session IDs: a fixed prefix and ULID. Other values are never hashed.
++const RATE_LIMIT_SESSION_ID = /^session_[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
++const RATE_LIMIT_SESSION_DOMAIN = 'hackerai:auth-refresh-429-session:v1:';
++
++type RateLimitSession = [
++  fingerprint: string | null,
++  shape: 'valid' | 'absent' | 'unrecognized' | 'unreadable' | 'crypto_unavailable',
++];
++
++/**
++ * One-way fingerprint of the original session the SDK already attached to its
++ * TokenRefreshError. Emits only a truncated SHA-256 digest, never the ID.
++ */
++const getRateLimitSession = async (record: Record<string, unknown>): Promise<RateLimitSession> => {
++  let sessionId: unknown;
++  try {
++    sessionId = record.sessionId;
++  } catch {
++    return [null, 'unreadable'];
++  }
++  if (sessionId == null) return [null, 'absent'];
++  if (typeof sessionId !== 'string' || !RATE_LIMIT_SESSION_ID.test(sessionId)) return [null, 'unrecognized'];
++  try {
++    const digest = await globalThis.crypto.subtle.digest(
++      'SHA-256',
++      new TextEncoder().encode(RATE_LIMIT_SESSION_DOMAIN + sessionId),
++    );
++    const hex = Array.from(new Uint8Array(digest, 0, 16), (byte) => byte.toString(16).padStart(2, '0'));
++    return [hex.join(''), 'valid'];
++  } catch {
++    return [null, 'crypto_unavailable'];
++  }
++};
++
++/**
++ * Fixed, primitive-only metadata for the existing nonterminal refresh warning.
++ * Reads the thrown value and at most one cause; never copies provider text.
++ */
++const getRefreshFailureDiagnostics = async (error: unknown): Promise<string> => {
++  const root = describeRefreshFailure(error);
++  const record = error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
++  let cause: RefreshFailureDescription = ['none', null, 'absent', 'none'];
++  let firstCause: unknown;
++  let isTransient: boolean | string = 'absent';
++  if (record) {
++    try {
++      firstCause = record.cause;
++      if (firstCause != null && firstCause !== error) cause = describeRefreshFailure(firstCause);
++    } catch {
++      cause = ['unreadable', null, 'unreadable', 'unreadable'];
++    }
++    try {
++      const value = record.isTransient;
++      isTransient = typeof value === 'boolean' ? value : value === undefined ? 'absent' : 'other';
++    } catch {
++      isTransient = 'unreadable';
++    }
++  }
++  // Only an already-projected WorkOS 429, preferring the immediate cause.
++  const rateLimited = isRateLimitFailure(cause) ? firstCause : isRateLimitFailure(root) ? error : null;
++  let rateLimit = {};
++  if (rateLimited) {
++    const rateLimitRecord = rateLimited as Record<string, unknown>;
++    // WorkOS sets requestID to '' when the response has no X-Request-ID.
++    const [requestId, requestIdShape] = readRateLimitField(rateLimitRecord, 'requestID', isRateLimitRequestId, '');
++    const [retryAfter, retryAfterShape] = readRateLimitField(rateLimitRecord, 'retryAfter', isRateLimitRetryAfter);
++    // Only the SDK's TokenRefreshError carries the original session.
++    const [sessionFingerprint, sessionShape]: RateLimitSession =
++      root[0] === 'TokenRefreshError' && record ? await getRateLimitSession(record) : [null, 'absent'];
++    rateLimit = {
++      auth_action_refresh_rate_limit_diagnostic_version: 1,
++      auth_action_refresh_rate_limit_request_id: requestId,
++      auth_action_refresh_rate_limit_request_id_shape: requestIdShape,
++      auth_action_refresh_rate_limit_retry_after_seconds: retryAfter,
++      auth_action_refresh_rate_limit_retry_after_shape: retryAfterShape,
++      auth_action_refresh_rate_limit_session_diagnostic_version: 1,
++      auth_action_refresh_rate_limit_session_fingerprint: sessionFingerprint,
++      auth_action_refresh_rate_limit_session_shape: sessionShape,
++    };
++  }
++  return JSON.stringify({
++    event: 'auth.access_token_refresh_failed',
++    boundary: 'server_action',
++    auth_action_refresh_diagnostic_version: 1,
++    auth_action_refresh_error_kind: root[0],
++    auth_action_refresh_error_status: root[1],
++    auth_action_refresh_error_status_shape: root[2],
++    auth_action_refresh_error_code: root[3],
++    auth_action_refresh_cause_kind: cause[0],
++    auth_action_refresh_cause_status: cause[1],
++    auth_action_refresh_cause_status_shape: cause[2],
++    auth_action_refresh_cause_code: cause[3],
++    auth_action_refresh_is_transient: isTransient,
++    ...rateLimit,
++  });
++};
++
++/**
++ * Client-triggered server actions run after middleware, so a session can end
++ * between the middleware check and the action's refresh. Treat only WorkOS's
++ * exact ended-session or terminal invalid-refresh-token response as signed out; all other auth errors still fail
++ * visibly so configuration, provider, and authorization defects are not hidden.
++ */
++async function recoverEndedSession<T>(loadAuth: () => Promise<T>, fallback: T): Promise<T> {
++  try {
++    return await loadAuth();
++  } catch (error) {
++    if (isInvalidRefreshTokenError(error)) {
++      console.warn(JSON.stringify({ event: 'auth.invalid_refresh_token', boundary: 'server_action' }));
++      return fallback;
++    }
++    if (!isEndedSessionRefreshError(error)) {
++      throw error;
++    }
++    return fallback;
++  }
++}
++
+ /**
+  * This action is only accessible to authenticated users,
+  * there is no need to check the session here as the middleware will
+@@ -40,7 +308,10 @@ export const getOrganizationAction = async (organizationId: string) => {
+   // authenticated within. The WorkOS client uses the app's API key, which can
+   // read any organization in the environment, so without this check any caller
+   // could fetch arbitrary organizations by ID (authorization bypass / IDOR).
+-  const { user, organizationId: sessionOrganizationId } = await withAuth();
++  const { user, organizationId: sessionOrganizationId } = await recoverEndedSession(
++    () => withAuth(),
++    { user: null } as NoUserInfo,
++  );
+   if (!user || sessionOrganizationId !== organizationId) {
+     return null;
+   }
+@@ -56,7 +327,7 @@ export const getAuthAction = async (options?: { ensureSignedIn?: boolean }) => {
+   // would call redirect() to an external URL, which causes CORS errors when
+   // invoked via a client-side fetch. Instead, return the sign-in URL so the
+   // client can redirect via window.location.href.
+-  const auth = await withAuth();
++  const auth = await recoverEndedSession(() => withAuth(), { user: null } as NoUserInfo);
+   const sanitized = sanitize(auth);
+ 
+   if (options?.ensureSignedIn && !auth.user) {
+@@ -67,16 +338,19 @@ export const getAuthAction = async (options?: { ensureSignedIn?: boolean }) => {
+   return sanitized;
+ };
+ 
+-export const refreshAuthAction = async ({
+-  ensureSignedIn,
+-  organizationId,
+-}: {
++type RefreshAuthActionOptions = {
+   ensureSignedIn?: boolean;
+   organizationId?: string;
+-}) => {
++};
++
++export const refreshAuthAction = async (options?: RefreshAuthActionOptions | null) => {
++  const { ensureSignedIn, organizationId } = options ?? {};
+   // Never pass ensureSignedIn to refreshSession from a server action for the
+   // same CORS reason as getAuthAction above.
+-  const auth = await refreshSession({ organizationId });
++  const auth = await recoverEndedSession(
++    () => refreshSession({ organizationId }),
++    { user: null } as NoUserInfo,
++  );
+   const sanitized = sanitize(auth);
+ 
+   if (ensureSignedIn && !auth.user) {
+@@ -88,7 +362,10 @@ export const refreshAuthAction = async ({
+ };
+ 
+ export const switchToOrganizationAction = async (organizationId: string, options?: SwitchToOrganizationOptions) => {
+-  return sanitize(await switchToOrganization(organizationId, options));
++  return sanitize(await recoverEndedSession(
++    () => switchToOrganization(organizationId, options),
++    { user: null } as NoUserInfo,
++  ));
+ };
+ 
+ /**
+@@ -96,7 +373,7 @@ export const switchToOrganizationAction = async (organizationId: string, options
+  * It is used to fetch the access token from the server.
+  */
+ export async function getAccessTokenAction() {
+-  const auth = await withAuth();
++  const auth = await recoverEndedSession(() => withAuth(), { user: null } as NoUserInfo);
+   return auth.accessToken;
+ }
+ 
+@@ -112,7 +389,18 @@ export async function refreshAccessTokenAction(): Promise<RefreshAccessTokenActi
+     const auth = await refreshSession();
+     return { accessToken: auth.accessToken };
+   } catch (error) {
+-    console.warn('Failed to refresh access token:', error instanceof Error ? error.message : String(error));
++    if (isInvalidRefreshTokenError(error)) {
++      console.warn(JSON.stringify({ event: 'auth.invalid_refresh_token', boundary: 'server_action' }));
++      return { accessToken: undefined };
++    }
++    if (isEndedSessionRefreshError(error)) {
++      return { accessToken: undefined };
++    }
++    console.warn(
++      'Failed to refresh access token:',
++      error instanceof Error ? error.message : String(error),
++      await getRefreshFailureDiagnostics(error),
++    );
+     return {
+       accessToken: undefined,
+       error: 'Failed to refresh access token',
+diff --git a/src/interfaces.ts b/src/interfaces.ts
+index c0d05b2de0f6227ad77849fbb45af6a266bf2c37..a5c1d424dfff590d3fe487c3f334ac4976117a65 100644
+--- a/src/interfaces.ts
++++ b/src/interfaces.ts
+@@ -146,6 +146,10 @@ export interface AuthkitOptions {
+    * a total lifetime of 5 minutes or less). Set to `0` to disable.
+    */
+   refreshBufferSeconds?: number;
++  /** Synchronous diagnostics for the pending session step. Receives only a phase label. */
++  onSessionPhase?: (
++    phase: 'read_cookie' | 'prepare_anonymous_response' | 'verify_access_token' | 'refresh_request' | 'finish_refresh' | 'prepare_refresh_fallback',
++  ) => undefined;
+   onSessionRefreshSuccess?: (data: {
+     accessToken: string;
+     user: User;
+@@ -161,6 +165,12 @@ export interface AuthkitOptions {
+      * session cookie is preserved for a later retry instead of being cleared.
+      */
+     isTransient: boolean;
++    /**
++     * Diagnostic only: the last refresh step this request reached before the
++     * failure. `refresh_request` means the WorkOS refresh call was awaited, not
++     * that no HTTP response arrived.
++     */
++    refreshStage?: 'before_refresh_request' | 'refresh_request' | 'after_refresh_response';
+   }) => void | Promise<void>;
+ }
+ 
+diff --git a/src/session.ts b/src/session.ts
+index 9cd410fc84198b027c3c9f112529a9d579c898dd..3eef8507a98ba196b3d001efd7451fcfc1475e00 100644
+--- a/src/session.ts
++++ b/src/session.ts
+@@ -167,6 +167,15 @@ async function updateSession(
+   request: NextRequest,
+   options: AuthkitOptions = { debug: false },
+ ): Promise<AuthkitResponse> {
++  const reportPhase = (phase: Parameters<NonNullable<AuthkitOptions['onSessionPhase']>>[0]) => {
++    try {
++      options.onSessionPhase?.(phase);
++    } catch {
++      // Diagnostics cannot affect authentication.
++    }
++  };
++
++  reportPhase('read_cookie');
+   const session = await getSessionFromCookie(request);
+ 
+   // Since we're setting the headers in the response, we need to create a new Headers object without copying
+@@ -195,6 +204,7 @@ async function updateSession(
+       console.log('No session found from cookie');
+     }
+ 
++    reportPhase('prepare_anonymous_response');
+     const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
+       returnPathname: getReturnPathname(request.url),
+       redirectUri: options.redirectUri || WORKOS_REDIRECT_URI,
+@@ -211,6 +221,7 @@ async function updateSession(
+     };
+   }
+ 
++  reportPhase('verify_access_token');
+   const hasValidSession = await verifyAccessToken(session.accessToken);
+   const isExpiring = hasValidSession && isTokenExpiring(session.accessToken, options.refreshBufferSeconds);
+ 
+@@ -262,6 +273,9 @@ async function updateSession(
+     return respondWithCurrentToken();
+   }
+ 
++  // Diagnostic only: records how far this request's refresh got before a failure.
++  let refreshStage: 'before_refresh_request' | 'refresh_request' | 'after_refresh_response' = 'before_refresh_request';
++
+   try {
+     if (options.debug) {
+       // istanbul ignore next
+@@ -273,6 +287,8 @@ async function updateSession(
+     }
+ 
+     const { org_id: organizationIdFromAccessToken } = decodeJwt<AccessToken>(session.accessToken);
++    refreshStage = 'refresh_request';
++    reportPhase('refresh_request');
+ 
+     const { accessToken, refreshToken, user, impersonator, authenticationMethod } =
+       await getWorkOS().userManagement.authenticateWithRefreshToken({
+@@ -280,6 +296,8 @@ async function updateSession(
+         refreshToken: session.refreshToken,
+         organizationId: organizationIdFromAccessToken,
+       });
++    refreshStage = 'after_refresh_response';
++    reportPhase('finish_refresh');
+ 
+     if (options.debug) {
+       console.log('Session successfully refreshed');
+@@ -378,7 +396,8 @@ async function updateSession(
+       }
+     }
+ 
+-    options.onSessionRefreshError?.({ error: e, request, isTransient });
++    reportPhase('prepare_refresh_fallback');
++    options.onSessionRefreshError?.({ error: e, request, isTransient, refreshStage });
+ 
+     const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
+       returnPathname: getReturnPathname(request.url),
+diff --git a/src/workos.ts b/src/workos.ts
+index 104269afe921264f74e2e78ee5b8c9b38c95cd83..f767b15e8088e3892cc9f3888867914d152e3f1b 100644
+--- a/src/workos.ts
++++ b/src/workos.ts
+@@ -8,15 +8,62 @@ const options = {
+   apiHostname: WORKOS_API_HOSTNAME,
+   https: WORKOS_API_HTTPS ? WORKOS_API_HTTPS === 'true' : true,
+   port: WORKOS_API_PORT ? parseInt(WORKOS_API_PORT) : undefined,
++  // HackerAI: fail a stalled request-path call fast instead of the SDK's
++  // 60s per attempt plus 3 retries. Keep equal to WORKOS_REQUEST_TIMEOUT_MS
++  // and WORKOS_REQUEST_MAX_RETRIES in app/api/workos.ts.
++  timeout: 4000,
++  maxRetries: 1,
+   appInfo: {
+     name: 'authkit/nextjs',
+     version: VERSION,
+   },
+ };
+ 
++/** The `@workos-inc/node` FetchHttpClient internals this patch relies on. */
++type RetryingHttpClient = {
++  fetchRequestWithRetry: (url: string, method: string, body: unknown, ...rest: unknown[]) => Promise<unknown>;
++  sleep: (retryAttempt: number, retryAfterMs: number | null) => Promise<void>;
++};
++
++const isRefreshTokenGrant = (url: unknown, method: unknown, body: unknown): boolean => {
++  if (method !== 'POST' || typeof url !== 'string' || typeof body !== 'string') return false;
++  if (!/\/user_management\/authenticate(?:[?#]|$)/.test(url)) return false;
++  try {
++    return (JSON.parse(body) as { grant_type?: unknown } | null)?.grant_type === 'refresh_token';
++  } catch {
++    return false;
++  }
++};
++
++/**
++ * HackerAI: WorkOS can rate-limit a refresh with `Retry-After: 0`, which the SDK
++ * honors by retrying at once. For the refresh-token grant only, treat a zero or
++ * already elapsed delay like a missing header so the one retry uses the SDK's own
++ * jittered backoff. Positive delays, the retry cap, timeouts and the final error
++ * (including its `retryAfter`) are unchanged, as is every other WorkOS request.
++ * If the SDK's client shape changes, the SDK's behavior applies unmodified.
++ */
++function backOffImmediateRefreshRetry(workos: WorkOS): WorkOS {
++  const client = (workos as unknown as { client?: Partial<RetryingHttpClient> }).client;
++  const { fetchRequestWithRetry, sleep } = client ?? {};
++  if (!client || typeof fetchRequestWithRetry !== 'function' || typeof sleep !== 'function') return workos;
++  // Per-call view of the client: no state is shared between concurrent requests.
++  const refreshClient = Object.create(client, {
++    sleep: {
++      value: (retryAttempt: number, retryAfterMs: number | null) =>
++        sleep(retryAttempt, retryAfterMs === 0 ? null : retryAfterMs),
++    },
++  });
++  client.fetchRequestWithRetry = function (this: unknown, url, method, body, ...rest) {
++    const target = isRefreshTokenGrant(url, method, body) ? refreshClient : this;
++    return fetchRequestWithRetry.call(target, url, method, body, ...rest);
++  };
++  return workos;
++}
++
+ /**
+  * Create a WorkOS instance with the provided API key and options.
+  * If an instance already exists, it returns the existing instance.
+  * @returns The WorkOS instance.
+  */
+-export const getWorkOS = lazy(() => new WorkOS(WORKOS_API_KEY, options));
++export const getWorkOS = lazy(() => backOffImmediateRefreshRetry(new WorkOS(WORKOS_API_KEY, options)));

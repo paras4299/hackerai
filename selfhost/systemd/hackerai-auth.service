@@ -1,0 +1,19 @@
+[Unit]
+Description=HackerAI local sign-in
+After=network.target
+
+[Service]
+User=hackerai
+WorkingDirectory=/opt/hackerai
+EnvironmentFile=/opt/hackerai/.env.local
+ExecStart=/usr/local/bin/node selfhost/auth-server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/hackerai
+
+[Install]
+WantedBy=multi-user.target

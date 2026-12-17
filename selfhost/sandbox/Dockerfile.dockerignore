@@ -1,0 +1,5 @@
+*
+!packages/local
+packages/local/node_modules
+packages/local/dist
+!selfhost/sandbox/start.sh

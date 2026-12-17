@@ -1,0 +1,22 @@
+[Unit]
+Description=HackerAI Agent runner
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=hackerai
+WorkingDirectory=/opt/hackerai
+Environment=NODE_ENV=production
+ExecStart=/usr/local/bin/node --enable-source-maps --env-file=.env.local .agent-runner/main.mjs
+Restart=always
+RestartSec=3
+# Running Agents are stopped and their answers saved first.
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/hackerai
+
+[Install]
+WantedBy=multi-user.target

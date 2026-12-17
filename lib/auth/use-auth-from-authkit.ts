@@ -1,0 +1,614 @@
+"use client";
+
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useMemo,
+  useState,
+} from "react";
+import { useAuth, useAccessToken } from "@workos-inc/authkit-nextjs/components";
+import { beginServerActionDiagnostic } from "@/lib/analytics/server-action-diagnostics";
+import { classifyServerActionUnavailable } from "@/lib/analytics/server-action-privacy";
+import { CrossTabMutex } from "@/lib/auth/cross-tab-mutex";
+import {
+  clearExpiredSharedToken,
+  getFreshSharedTokenWithFallback,
+} from "@/lib/auth/shared-token";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import { isCrossTabTokenSharingEnabled } from "@/lib/auth/feature-flags";
+import { tokenMatchesWorkOSSession } from "@/lib/auth/workos-token-scope";
+import {
+  advanceConvexAuthTokenDecisionContext,
+  beginConvexAuthRecoveryDecision,
+  beginConvexAuthTokenDecision,
+  createConvexAuthTokenDecisionOwner,
+  deriveConvexAuthProviderState,
+  publishConvexAuthProviderState,
+  setConvexAuthStaleServerAction,
+} from "@/lib/auth/convex-auth-diagnostics";
+
+// Singleton mutex shared across all hook instances in this tab
+const refreshMutex = new CrossTabMutex({
+  lockKey: "hackerai-token-refresh",
+  lockTimeoutMs: 15000,
+  onLog: (msg) => console.log(`[Convex Auth] ${msg}`),
+});
+
+const REFRESH_COOLDOWN_MS = 10_000;
+const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
+  10_000, 20_000, 40_000, 60_000,
+] as const;
+
+/**
+ * Next's client rejection of a Server Action reference this document's build
+ * still sends but the deployment no longer serves. Only this exact shape shows
+ * that another token attempt from the same document cannot succeed.
+ */
+function isStaleServerActionRejection(error: unknown): boolean {
+  const match = classifyServerActionUnavailable(error);
+  return (
+    match?.matched_pattern === "next_unrecognized_action_message" &&
+    match.reference_shape === "hex42"
+  );
+}
+
+/**
+ * Observe each actual AuthKit token call: classify it with the shared Server
+ * Action diagnostic, and report a stale-action rejection to `onStale`. The
+ * settlement handlers attach to the call's own promise before the caller
+ * awaits it, so a recognized rejection is recorded before any fallback
+ * handles it, and the caller still receives the identical promise, value and
+ * rejection.
+ */
+function observeAuthKitTokenCall<T>(
+  call: () => Promise<T>,
+  isCurrent: () => boolean,
+  onStale: () => void,
+): Promise<T> {
+  if (!isCurrent()) return call();
+  const settleDiagnostic = beginServerActionDiagnostic("convex_auth_token");
+  const settle = (error?: unknown) => {
+    if (!isCurrent()) return;
+    settleDiagnostic(error);
+    if (isStaleServerActionRejection(error)) onStale();
+  };
+  let pending: Promise<T>;
+  try {
+    pending = call();
+  } catch (error) {
+    settle(error);
+    throw error;
+  }
+  void Promise.resolve(pending).then(() => settle(), settle);
+  return pending;
+}
+
+export function useSharedTokenCleanup(enabled: boolean): void {
+  useEffect(() => {
+    if (!enabled) return;
+    clearExpiredSharedToken();
+  }, [enabled]);
+}
+
+export type ConvexAuthState = {
+  isLoading: boolean;
+  isAuthenticated: boolean;
+  fetchAccessToken: (args?: {
+    forceRefreshToken?: boolean;
+  }) => Promise<string | null>;
+};
+
+export type AuthKitDeps = {
+  useAuth: typeof useAuth;
+  useAccessToken: typeof useAccessToken;
+  mutex: CrossTabMutex;
+  matchesToken?: typeof tokenMatchesWorkOSSession;
+  isCrossTabEnabled?: (userId: string | undefined) => boolean;
+};
+
+const defaultDeps: AuthKitDeps = {
+  useAuth,
+  useAccessToken,
+  mutex: refreshMutex,
+  isCrossTabEnabled: isCrossTabTokenSharingEnabled,
+};
+
+export function useAuthFromAuthKit(
+  deps: AuthKitDeps = defaultDeps,
+): ConvexAuthState {
+  const {
+    user,
+    loading: isLoading,
+    organizationId,
+    entitlements,
+    sessionId,
+    refreshAuth,
+  } = deps.useAuth();
+  const { getAccessToken, accessToken, refresh } = deps.useAccessToken();
+  const accessTokenRef = useRef<string | undefined>(undefined);
+  const lastRefreshErrorAt = useRef<number>(0);
+  const resolvedOrgIdRef = useRef<string | undefined>(undefined);
+  const inFlightOrgIdRef = useRef<string | undefined>(undefined);
+  const resolvedOrgUserIdRef = useRef<string | undefined>(undefined);
+  const authContext = JSON.stringify([user?.id, sessionId, organizationId]);
+  const authContextRef = useRef(authContext);
+  const userId = user?.id;
+  const matchesToken = deps.matchesToken ?? tokenMatchesWorkOSSession;
+  // AuthKit's token store (seeded from a one-shot cookie), its cached token
+  // and the profile-wide shared tab token are not bound to this committed
+  // session. Only an unexpired token issued for it may reach Convex from any
+  // path, including the cached cooldown and exception fallbacks.
+  const isUsableToken = useCallback(
+    (token: string | null | undefined): token is string =>
+      !!token &&
+      !!userId &&
+      matchesToken(token, { userId, sessionId, organizationId }),
+    [userId, sessionId, organizationId, matchesToken],
+  );
+  // Diagnostics only: this provider's stable token-decision owner. It is never
+  // set, so it adds no updates, and is published only with committed state.
+  const [tokenDecisions] = useState(createConvexAuthTokenDecisionOwner);
+  useLayoutEffect(() => {
+    authContextRef.current = authContext;
+    advanceConvexAuthTokenDecisionContext(tokenDecisions);
+  }, [authContext, tokenDecisions]);
+  const [recovery, setRecovery] = useState<{
+    context: string;
+    failedToken: string | undefined;
+  } | null>(null);
+  const isRecovering = !!user && recovery?.context === authContext;
+  // Diagnostics distinguish which provider boolean holds Convex in loading.
+  const providerState = deriveConvexAuthProviderState({
+    ownerPresent: !!user,
+    authKitLoading: !!isLoading,
+    tokenRecovering: isRecovering,
+  });
+  useLayoutEffect(
+    () => publishConvexAuthProviderState(providerState, tokenDecisions),
+    [providerState, tokenDecisions],
+  );
+  const sessionRecoveryRef = useRef<{
+    userId: string;
+    startedAt: number;
+    pending: Promise<boolean>;
+  } | null>(null);
+
+  const isCrossTabEnabled = useMemo(
+    () => (deps.isCrossTabEnabled ?? isCrossTabTokenSharingEnabled)(user?.id),
+    [deps.isCrossTabEnabled, user?.id],
+  );
+
+  useSharedTokenCleanup(isCrossTabEnabled);
+
+  // Eagerly ensure session is scoped to the user's organization so JWTs
+  // include entitlements (e.g. "pro-plus-plan"). Skip the mount rotation when
+  // the verified initial token already resolved this organization and its
+  // entitlements; still refresh if the organization changes or entitlements
+  // are missing.
+  useEffect(() => {
+    if (!userId) {
+      resolvedOrgUserIdRef.current = undefined;
+      resolvedOrgIdRef.current = undefined;
+      inFlightOrgIdRef.current = undefined;
+      return;
+    }
+    if (resolvedOrgUserIdRef.current !== userId) {
+      resolvedOrgUserIdRef.current = userId;
+      resolvedOrgIdRef.current = undefined;
+      inFlightOrgIdRef.current = undefined;
+    }
+    if (!organizationId || !refreshAuth) return;
+    if (
+      resolvedOrgIdRef.current === organizationId ||
+      inFlightOrgIdRef.current === organizationId
+    ) {
+      return;
+    }
+
+    if (
+      resolvedOrgIdRef.current === undefined &&
+      Array.isArray(entitlements) &&
+      entitlements.length > 0
+    ) {
+      resolvedOrgIdRef.current = organizationId;
+      return;
+    }
+
+    inFlightOrgIdRef.current = organizationId;
+    refreshAuth({ organizationId })
+      .then((result) => {
+        if (
+          resolvedOrgUserIdRef.current === userId &&
+          (!result || !("error" in result))
+        ) {
+          resolvedOrgIdRef.current = organizationId;
+        }
+      })
+      .catch(() => {
+        // Non-fatal: the token may still include entitlements if the
+        // session was already org-scoped.
+      })
+      .finally(() => {
+        if (inFlightOrgIdRef.current === organizationId) {
+          inFlightOrgIdRef.current = undefined;
+        }
+      });
+  }, [userId, organizationId, entitlements, refreshAuth]);
+
+  useEffect(() => {
+    accessTokenRef.current = accessToken;
+  }, [accessToken]);
+
+  const isAuthenticated = !!user;
+
+  useEffect(() => {
+    setRecovery((current) =>
+      current?.context === authContext ? current : null,
+    );
+    lastRefreshErrorAt.current = 0;
+    sessionRecoveryRef.current = null;
+  }, [authContext]);
+
+  const reconcileMissingToken = useCallback(async (): Promise<boolean> => {
+    if (!user || !refreshAuth) return false;
+    const previous = sessionRecoveryRef.current;
+    if (
+      previous?.userId === user.id &&
+      Date.now() - previous.startedAt < 10_000
+    ) {
+      return previous.pending;
+    }
+
+    // Token refresh updates AuthKit's token store, but not its cached user.
+    // Reconcile that user before Convex renders the signed-out page. Unlike
+    // getAuth, refreshAuth preserves the user on transient request failures.
+    const pending = (async () => {
+      try {
+        const result = await refreshAuth();
+        return result !== undefined;
+      } catch {
+        // A failed session check is not evidence that the user signed out.
+        return true;
+      }
+    })();
+    sessionRecoveryRef.current = {
+      userId: user.id,
+      startedAt: Date.now(),
+      pending,
+    };
+    return pending;
+  }, [user, refreshAuth]);
+
+  const startRecovery = useCallback(() => {
+    if (authContextRef.current !== authContext) return;
+    setRecovery((current) =>
+      current?.context === authContext
+        ? current
+        : { context: authContext, failedToken: accessTokenRef.current },
+    );
+  }, [authContext]);
+
+  // A token-store refresh alone does not restart Convex after it has cleared
+  // auth: AuthKit's getAccessToken/refresh callbacks have stable identities.
+  // Keep transient failures in loading state until a usable token returns (or
+  // the session check clears the user). The loading transition makes
+  // ConvexProviderWithAuth register auth again without rotating every token.
+  useEffect(() => {
+    if (!isRecovering) return;
+    let cancelled = false;
+    let pending = false;
+    let clearPendingStep: (() => void) | undefined;
+    let refreshMismatchedToken = false;
+    let hiddenDesktopFailureCount = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
+
+    const isOffline = () => navigator.onLine === false;
+    const retry = async () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (cancelled || pending) return;
+      if (isOffline()) {
+        // Event-driven: the `online` listener wakes retry() when connectivity returns.
+        return;
+      }
+      const isHidden = document.visibilityState === "hidden";
+      const isDesktop = isTauriEnvironment();
+      if (isHidden && !isDesktop) {
+        // Event-driven on hidden web tabs: visibility/focus/pageshow wake retry().
+        return;
+      }
+      if (!isHidden && hiddenDesktopFailureCount > 0) {
+        hiddenDesktopFailureCount = 0;
+        nextAttemptAt = Math.min(
+          nextAttemptAt,
+          lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS,
+        );
+      }
+      const remainingMs = nextAttemptAt - Date.now();
+      if (remainingMs > 0) {
+        timer = setTimeout(retry, remainingMs);
+        return;
+      }
+      pending = true;
+      const { settle, enterStep, clearStep } = beginConvexAuthRecoveryDecision(
+        tokenDecisions,
+        authContextRef.current === recovery?.context,
+      );
+      clearPendingStep = clearStep;
+      const requestContext = tokenDecisions.context;
+      const setStale = (stale: boolean) =>
+        setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
+      try {
+        // AuthKit checks JWT expiry and deduplicates concurrent wake refreshes.
+        // The SDK can keep returning an unexpired token after a failed refresh.
+        // If reconciling the session left it in place, bypass that cache on the
+        // next bounded retry.
+        enterStep(refreshMismatchedToken ? "refresh" : "get_access_token");
+        const fetched = await observeAuthKitTokenCall(
+          refreshMismatchedToken ? refresh : getAccessToken,
+          () =>
+            !cancelled &&
+            authContextRef.current === recovery?.context &&
+            tokenDecisions.context === requestContext,
+          () => setStale(true),
+        );
+        if (cancelled || authContextRef.current !== recovery?.context) {
+          settle("context_superseded");
+          return;
+        }
+        // Another account's, session's or organization's token counts as
+        // missing, so the session check reconciles AuthKit's committed scope.
+        const token = isUsableToken(fetched) ? fetched : undefined;
+        refreshMismatchedToken = !!fetched && !token;
+        if (!token) {
+          enterStep("reconcile_session");
+          await reconcileMissingToken();
+        }
+        if (cancelled || authContextRef.current !== recovery?.context) {
+          settle("context_superseded");
+          return;
+        }
+        if (token) {
+          settle("token");
+          setStale(false);
+          accessTokenRef.current = token;
+          lastRefreshErrorAt.current = 0;
+          setRecovery(null);
+          return;
+        }
+        settle("null");
+      } catch {
+        // A transport/provider failure is not evidence of sign-out.
+        settle(
+          cancelled || authContextRef.current !== recovery?.context
+            ? "context_superseded"
+            : "exception_fallback",
+        );
+      } finally {
+        clearPendingStep = undefined;
+        pending = false;
+      }
+      if (!cancelled) {
+        const now = Date.now();
+        lastRefreshErrorAt.current = now;
+        if (isOffline()) {
+          nextAttemptAt = now + REFRESH_COOLDOWN_MS;
+          return;
+        }
+        const hiddenAfterAttempt = document.visibilityState === "hidden";
+        const desktopAfterAttempt = isTauriEnvironment();
+        if (hiddenAfterAttempt && !desktopAfterAttempt) {
+          nextAttemptAt = now + REFRESH_COOLDOWN_MS;
+          return;
+        }
+        let delayMs = REFRESH_COOLDOWN_MS;
+        if (hiddenAfterAttempt && desktopAfterAttempt) {
+          delayMs =
+            DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS[
+              Math.min(
+                hiddenDesktopFailureCount,
+                DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS.length - 1,
+              )
+            ];
+          hiddenDesktopFailureCount += 1;
+        } else {
+          hiddenDesktopFailureCount = 0;
+        }
+        nextAttemptAt = now + delayMs;
+        timer = setTimeout(retry, delayMs);
+      }
+    };
+
+    // The SDK may have already recovered in the background during cooldown.
+    if (accessToken && accessToken !== recovery?.failedToken) nextAttemptAt = 0;
+    void retry();
+    window.addEventListener("online", retry);
+    window.addEventListener("focus", retry);
+    window.addEventListener("pageshow", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      cancelled = true;
+      // The SDK call may outlive this effect without a newer token attempt.
+      clearPendingStep?.();
+      clearTimeout(timer);
+      window.removeEventListener("online", retry);
+      window.removeEventListener("focus", retry);
+      window.removeEventListener("pageshow", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [
+    isRecovering,
+    recovery,
+    accessToken,
+    getAccessToken,
+    refresh,
+    isUsableToken,
+    reconcileMissingToken,
+    tokenDecisions,
+  ]);
+
+  const fetchAccessToken = useCallback(
+    async ({
+      forceRefreshToken,
+    }: { forceRefreshToken?: boolean } = {}): Promise<string | null> => {
+      const settle = beginConvexAuthTokenDecision(
+        tokenDecisions,
+        forceRefreshToken ? "forced_refresh" : "ordinary",
+        authContextRef.current === authContext,
+      );
+      if (authContextRef.current !== authContext) {
+        settle("context_superseded", false);
+        return null;
+      }
+      if (!user) {
+        settle("no_owner", false);
+        return null;
+      }
+
+      // A cached token is a fallback only for this committed session.
+      const usableCachedToken = () =>
+        isUsableToken(accessTokenRef.current) ? accessTokenRef.current : null;
+      const requestContext = tokenDecisions.context;
+      const isCurrentRequest = () =>
+        authContextRef.current === authContext &&
+        tokenDecisions.context === requestContext;
+      const setStale = (stale: boolean) =>
+        setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
+      const getObservedAccessToken = () =>
+        observeAuthKitTokenCall(getAccessToken, isCurrentRequest, () =>
+          setStale(true),
+        );
+      try {
+        let token: string | null | undefined;
+        let refreshed = false;
+        const refreshOnce = () => {
+          refreshed = true;
+          return observeAuthKitTokenCall(refresh, isCurrentRequest, () =>
+            setStale(true),
+          );
+        };
+        if (forceRefreshToken) {
+          // Cooldown: skip refresh if we recently hit an error (e.g., rate limit)
+          // to prevent Convex retry loops from hammering the server
+          if (Date.now() - lastRefreshErrorAt.current < REFRESH_COOLDOWN_MS) {
+            console.log(
+              "[Convex Auth] Skipping refresh during cooldown, using cached token",
+            );
+            const cached = usableCachedToken();
+            settle("cooldown_fallback", !!cached);
+            return cached;
+          }
+
+          // Use new cross-tab coordination if feature flag is enabled
+          if (isCrossTabEnabled) {
+            // Convex is asking for a fresh token (current one was rejected).
+            // Coordinate refresh across tabs to avoid redundant API calls.
+            const refreshWithLock = async () => {
+              const token = await deps.mutex.withLock(async () => {
+                // Double-check after acquiring lock - another tab may have refreshed while we waited
+                return getFreshSharedTokenWithFallback(
+                  refreshOnce,
+                  isUsableToken,
+                );
+              });
+              // If lock timed out, fall back to getAccessToken
+              return (
+                token ??
+                (await getFreshSharedTokenWithFallback(
+                  getObservedAccessToken,
+                  isUsableToken,
+                ))
+              );
+            };
+
+            token = await getFreshSharedTokenWithFallback(
+              refreshWithLock,
+              isUsableToken,
+            );
+          } else {
+            // Legacy behavior: direct refresh without cross-tab coordination
+            token = await refreshOnce();
+          }
+        } else {
+          token = await getObservedAccessToken();
+        }
+        if (authContextRef.current !== authContext) {
+          settle("context_superseded", false);
+          return null;
+        }
+        if (token && !isUsableToken(token)) {
+          // Ask the current session cookie for a usable token once.
+          if (!refreshed) {
+            token = await refreshOnce();
+            if (authContextRef.current !== authContext) {
+              settle("context_superseded", false);
+              return null;
+            }
+          }
+          if (token && !isUsableToken(token)) {
+            // Keep Convex loading while AuthKit recovers a usable token
+            // for the committed session.
+            startRecovery();
+            settle("null", false);
+            return null;
+          }
+        }
+        if (!token) {
+          const recoveryFailed = await reconcileMissingToken();
+          if (authContextRef.current !== authContext) {
+            settle("context_superseded", false);
+            return null;
+          }
+          if (recoveryFailed) {
+            const cachedToken = usableCachedToken();
+            startRecovery();
+            settle("cached_fallback", !!cachedToken);
+            return cachedToken;
+          }
+          accessTokenRef.current = undefined;
+        } else {
+          accessTokenRef.current = token;
+          sessionRecoveryRef.current = null;
+          setStale(false);
+        }
+        const returned = token ?? null;
+        settle(token ? "token" : "null", !!returned);
+        return returned;
+      } catch {
+        if (authContextRef.current !== authContext) {
+          settle("context_superseded", false);
+          return null;
+        }
+        // Preserve the shell while the token is unavailable. Returning an old
+        // token alone can leave Convex signed out even after AuthKit recovers.
+        lastRefreshErrorAt.current = Date.now();
+        startRecovery();
+        console.log("[Convex Auth] Using cached token during network issues");
+        const cached = usableCachedToken();
+        settle("exception_fallback", !!cached);
+        return cached;
+      }
+    },
+    [
+      user,
+      getAccessToken,
+      isUsableToken,
+      refresh,
+      deps.mutex,
+      isCrossTabEnabled,
+      reconcileMissingToken,
+      startRecovery,
+      authContext,
+      tokenDecisions,
+    ],
+  );
+
+  return {
+    isLoading: isLoading || isRecovering,
+    isAuthenticated,
+    fetchAccessToken,
+  };
+}
